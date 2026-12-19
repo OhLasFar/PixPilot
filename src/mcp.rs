@@ -128,44 +128,24 @@ impl PilotServer {
         }
     }
 
-    /// `status`: `{"state":"disabled","scope":null}` or, only while a
-    /// grant lives, an active scope plus its target geometry. Window
-    /// geometry stays client-relative; desktop geometry is the virtual
-    /// screen across all monitors. `remaining_seconds` is null for a grant
-    /// that lasts until the user stops it.
+    /// `status`: `{"state":"disabled","scope":null}` or, while a grant
+    /// lives, the active desktop scope plus the virtual-screen geometry
+    /// across all monitors. `remaining_seconds` is null for a grant that
+    /// lasts until the user stops it.
     fn status(&self) -> CallToolResult {
         let Some(g) = self.current_grant() else {
             return json_result(&json!({"state": "disabled", "scope": null}));
         };
-        let remaining = g.remaining.map(|r| r.as_secs());
-        match &g.scope {
-            GrantScope::Window(id) => {
-                if let Ok(w) = input::lookup(id) {
-                    let client = json!({"width": w.width, "height": w.height});
-                    json_result(&json!({
-                        "state": "active",
-                        "scope": "window",
-                        "window": w,
-                        "client": client,
-                        "desktop": null,
-                        "remaining_seconds": remaining,
-                    }))
-                } else {
-                    // The authorized window went away: revoke (target loss)
-                    // and report disabled.
-                    revoke_and_notify(&self.shared);
-                    json_result(&json!({"state": "disabled", "scope": null}))
-                }
-            }
-            GrantScope::Desktop => json_result(&json!({
-                "state": "active",
-                "scope": "desktop",
-                "window": null,
-                "client": null,
-                "desktop": input::desktop_bounds(),
-                "remaining_seconds": remaining,
-            })),
+        if !g.scope.is_desktop() {
+            return json_result(&json!({"state": "disabled", "scope": null}));
         }
+        let remaining = g.remaining.map(|r| r.as_secs());
+        json_result(&json!({
+            "state": "active",
+            "scope": "desktop",
+            "desktop": input::desktop_bounds(),
+            "remaining_seconds": remaining,
+        }))
     }
 
     /// `stop`: the agent ends the session early. Always succeeds.
@@ -464,22 +444,8 @@ fn obj(props: Value, required: &[&str]) -> Value {
 
 fn point_props() -> Value {
     json!({
-        "x": {"type": "integer", "description": "X in pixels (window: client-relative; desktop: virtual-screen absolute)."},
-        "y": {"type": "integer", "description": "Y in pixels (window: client-relative; desktop: virtual-screen absolute)."},
-    })
-}
-
-fn window_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "id": {"type": "string"},
-            "title": {"type": "string"},
-            "app": {"type": "string"},
-            "width": {"type": "integer"},
-            "height": {"type": "integer"},
-        },
-        "required": ["id", "title", "app", "width", "height"],
+        "x": {"type": "integer", "description": "X in absolute virtual-screen pixels."},
+        "y": {"type": "integer", "description": "Y in absolute virtual-screen pixels."},
     })
 }
 
@@ -521,18 +487,11 @@ struct Def {
 
 #[allow(clippy::too_many_lines)] // declarative catalogue, not logic
 fn catalogue() -> Vec<Def> {
-    let size = json!({
-        "type": "object",
-        "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}},
-        "required": ["width", "height"],
-    });
     let status_out = json!({
         "type": "object",
         "properties": {
             "state": {"type": "string", "enum": ["disabled", "active"]},
-            "scope": {"type": ["string", "null"], "enum": ["window", "desktop", null]},
-            "window": {"anyOf": [window_schema(), {"type": "null"}]},
-            "client": {"anyOf": [size, {"type": "null"}]},
+            "scope": {"type": ["string", "null"], "enum": ["desktop", null]},
             "desktop": {"anyOf": [desktop_schema(), {"type": "null"}]},
             "remaining_seconds": {"type": ["integer", "null"]},
         },
@@ -562,7 +521,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "move_mouse",
             title: "Move mouse",
-            desc: "Move the pointer. Window scope uses client-relative pixels; desktop scope uses absolute virtual-screen pixels.",
+            desc: "Move the pointer to absolute virtual-screen coordinates (see status for the desktop bounds).",
             input: obj(point_props(), &["x", "y"]),
             output: None,
             read_only: false,
@@ -572,11 +531,11 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "click",
             title: "Click",
-            desc: "Click a scoped position. `button`: left (default), right, double, or middle for a desktop grant.",
+            desc: "Click at absolute virtual-screen coordinates. `button`: left (default), right, double or middle.",
             input: obj(
                 json!({
-                    "x": {"type": "integer", "description": "X in scoped pixels."},
-                    "y": {"type": "integer", "description": "Y in scoped pixels."},
+                    "x": {"type": "integer", "description": "X in absolute virtual-screen pixels."},
+                    "y": {"type": "integer", "description": "Y in absolute virtual-screen pixels."},
                     "button": {"type": "string", "enum": DESKTOP_BUTTONS, "default": "left"},
                 }),
                 &["x", "y"],
@@ -589,7 +548,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "drag",
             title: "Drag",
-            desc: "Drag with the left button held, from (x1,y1) to (x2,y2), in scoped pixels.",
+            desc: "Drag with the left button held, from (x1,y1) to (x2,y2), in absolute virtual-screen pixels.",
             input: obj(
                 json!({
                     "x1": {"type": "integer"}, "y1": {"type": "integer"},
@@ -605,12 +564,12 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "scroll",
             title: "Scroll",
-            desc: "Scroll at a scoped position; `steps` is wheel steps \
+            desc: "Scroll at absolute virtual-screen coordinates; `steps` is wheel steps \
                    (negative scrolls down).",
             input: obj(
                 json!({
-                    "x": {"type": "integer", "description": "X in scoped pixels."},
-                    "y": {"type": "integer", "description": "Y in scoped pixels."},
+                    "x": {"type": "integer", "description": "X in absolute virtual-screen pixels."},
+                    "y": {"type": "integer", "description": "Y in absolute virtual-screen pixels."},
                     "steps": {"type": "integer", "description": "Wheel steps (negative = down)."},
                 }),
                 &["x", "y", "steps"],
@@ -623,7 +582,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "type_text",
             title: "Type text",
-            desc: "Type Unicode text at the focus of the authorized window or desktop.",
+            desc: "Type Unicode text wherever the keyboard focus currently is; inserts at the caret like a keyboard and never clears existing text.",
             input: obj(
                 json!({"text": {"type": "string", "description": "Text to type."}}),
                 &["text"],
@@ -636,9 +595,9 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "press_key",
             title: "Press key",
-            desc: "Press a key. Window mode accepts enter, tab, escape, backspace, delete, arrows, home, end and space. Desktop mode also accepts letters, digits, function keys and shortcuts like ctrl+shift+s, alt+tab and win+e.",
+            desc: "Press a key or a modifier chord. Accepts enter, tab, escape, backspace, delete, arrows, home, end, space, letters, digits, function keys and chords like ctrl+a, ctrl+shift+s, alt+tab, win+e.",
             input: obj(
-                json!({"key": {"type": "string", "description": "Key or desktop chord."}}),
+                json!({"key": {"type": "string", "description": "Key name or chord, e.g. `f5`, `a`, `ctrl+a`, `ctrl+shift+s`."}}),
                 &["key"],
             ),
             output: None,
@@ -649,7 +608,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "clipboard_read",
             title: "Read clipboard",
-            desc: "Read clipboard text. Requires an active desktop grant; fails for a window grant.",
+            desc: "Read clipboard text. Requires active consent.",
             input: obj(json!({}), &[]),
             output: Some(obj(
                 json!({"text": {"type": "string", "description": "Clipboard text."}}),
@@ -662,7 +621,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "clipboard_write",
             title: "Write clipboard",
-            desc: "Replace the clipboard with text. Requires an active desktop grant.",
+            desc: "Replace the clipboard with text. Requires active consent.",
             input: obj(
                 json!({"text": {"type": "string", "description": "Text to place on the clipboard."}}),
                 &["text"],
@@ -675,7 +634,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "clipboard_files",
             title: "Copy files to clipboard",
-            desc: "Put absolute local file paths on the clipboard as a file drop. Requires an active desktop grant; use press_key ctrl+v to paste.",
+            desc: "Put absolute local file paths on the clipboard as a file drop. Requires active consent; use press_key ctrl+v to paste.",
             input: obj(
                 json!({"paths": {"type": "array", "minItems": 1, "items": {"type": "string"}}}),
                 &["paths"],
@@ -691,7 +650,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "screenshot",
             title: "Screenshot desktop",
-            desc: "Capture all monitors as one PNG image. Requires an active desktop grant.",
+            desc: "Capture all monitors as one PNG image. Requires active consent.",
             input: obj(json!({}), &[]),
             output: None,
             read_only: true,

@@ -316,12 +316,18 @@ pub fn cursor_ensure(owner: isize) -> isize {
 }
 
 /// Move the ring under the real cursor. Cheap enough for a 16 ms timer.
+/// Never shows the window: `SWP_SHOWWINDOW` would re-show it every tick
+/// after `cursor_show(false)` hid it on revoke.
 pub fn cursor_follow() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+        GetCursorPos, IsWindowVisible, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     };
     let hwnd = CURSOR.get();
     if hwnd == 0 {
+        return;
+    }
+    // SAFETY: `hwnd` is our own ring window on this thread.
+    if unsafe { IsWindowVisible(hwnd as HWND) } == 0 {
         return;
     }
     let mut pt = POINT::default();
@@ -339,7 +345,7 @@ pub fn cursor_follow() {
             pt.y - side / 2,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
@@ -358,8 +364,8 @@ pub fn cursor_show(show: bool, owner: isize) {
     // SAFETY: `hwnd` is our own ring window on this thread.
     unsafe {
         if show {
-            cursor_follow();
             let _ = ShowWindow(hwnd as HWND, SW_SHOWNA);
+            cursor_follow();
         } else {
             let _ = ShowWindow(hwnd as HWND, SW_HIDE);
         }
