@@ -1,0 +1,23 @@
+[package]
+name = "PixPilot"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Optional standalone companion to PixTray for explicitly user-authorized agent input control"
+repository = "https://github.com/OhLasFar/PixPilot"
+publish = false
+
+[lib]
+name = "pixpilot"
+
+[[bin]]
+name = "PixPilot"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[dependencies]
