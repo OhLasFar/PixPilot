@@ -271,7 +271,7 @@ mod tests {
         let mut mgr = SessionManager::new();
         let now = Instant::now();
         assert!(mgr.grant(GrantScope::Desktop, None, now));
-        let later = now + Duration::from_secs(86_400);
+        let later = now + Duration::from_hours(24);
         assert!(mgr.is_desktop_authorized(later));
         assert_eq!(mgr.check(&GrantScope::Desktop, later), Ok(None));
         assert_eq!(mgr.authorized(later).unwrap().remaining, None);

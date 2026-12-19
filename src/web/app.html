@@ -438,6 +438,7 @@ function buildPicker() {
 }
 function fillPicker() {
   if (!sel) return;
+  sel.disabled = !windowsLoaded;
   const cur = selId;
   sel.textContent = '';
   const ph = el('option', '', W.length ? t('grant.pick') : windowsLoaded ? t('grant.none') : t('grant.loading'));
@@ -583,7 +584,7 @@ function renderGrant() {
     const row = el('div', 'row2');
     const fld = el('div', 'fld'); fld.append(el('span', 'lbl', t('grant.target')), pickerWrap);
     pickerWrap.textContent = ''; pickerWrap.appendChild(buildPicker());
-    row.append(fld, Btn(t('grant.refresh'), 'outline', () => { fillPicker(); send({ type: 'windows' }); }, 'refresh'));
+    row.append(fld, Btn(t('grant.refresh'), 'outline', () => send({ type: 'windows' }), 'refresh'));
     grantBody.appendChild(row);
     grantBody.appendChild(el('span', 'lbl', t('grant.limit')));
     grantBody.appendChild(durRow(() => secondsW, s => { secondsW = s; store.set('pp-secs', s); }));
@@ -685,7 +686,14 @@ if (wv) wv.addEventListener('message', ev => {
       render();
       break;
     }
-    case 'windows': W = Array.isArray(m.windows) ? m.windows : []; windowsLoaded = true; if (grantKey) renderGrant(); break;
+    case 'windows':
+      W = Array.isArray(m.windows) ? m.windows : [];
+      windowsLoaded = true;
+      if (sel?.isConnected && grantBtn) {
+        fillPicker();
+        grantBtn.disabled = !S.hotkey || !winById(selId);
+      }
+      break;
     case 'error': toast(String(m.message || ''), false); break;
   }
 });

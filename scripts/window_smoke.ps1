@@ -212,7 +212,7 @@ try {
     # WebView2 may expose a control before its accessible name is ready.
     $combo = Wait-Until {
         $matchesByName = @(Uia-FindAll $root ([System.Windows.Automation.ControlType]::ComboBox) |
-            Where-Object { $_.Current.Name -in @('Target window', "Fen$([char]0xea)tre cible") })
+            Where-Object { $_.Current.IsEnabled -and $_.Current.Name -in @('Target window', "Fen$([char]0xea)tre cible") })
         if ($matchesByName.Count -eq 1) { $matchesByName[0] }
     } 15000 'named target window picker'
     $fr = $combo.Current.Name -eq "Fen$([char]0xea)tre cible"

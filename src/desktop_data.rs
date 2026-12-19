@@ -411,7 +411,7 @@ pub fn screenshot(authorized: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
     }
     let bgra = capture_bgra(x, y, w, h, authorized)?;
     let mut rgba = bgra;
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // BGRA -> RGBA
         px[3] = 255; // screen captures leave alpha undefined
     }
@@ -600,7 +600,9 @@ mod tests {
         assert_eq!(fwide, 1);
         // Decode the UTF-16 list after the header.
         let wide: Vec<u16> = blob[header..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let text = String::from_utf16_lossy(&wide);

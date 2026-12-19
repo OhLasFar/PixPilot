@@ -1040,10 +1040,10 @@ mod tests {
     #[test]
     fn lone_modifier_is_a_key_press() {
         let c = parse_desktop_key("win").expect("parses");
-        assert!(c.modifiers.is_empty());
+        assert_eq!(c.modifiers, [0u16; 0]);
         assert_eq!(c.key, VK_LWIN);
         let c = parse_desktop_key("ctrl").expect("parses");
-        assert!(c.modifiers.is_empty());
+        assert_eq!(c.modifiers, [0u16; 0]);
         assert_eq!(c.key, VK_CONTROL);
         let c = parse_desktop_key("ctrl+shift").expect("parses");
         assert_eq!(c.modifiers, [VK_CONTROL]);
