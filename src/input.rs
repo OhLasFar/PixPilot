@@ -21,6 +21,13 @@
 //!   mouse button is held, blocks everything outside the [`Action`]
 //!   allowlist, and never moves focus. Held buttons and keys are released
 //!   even on cancellation or partial `SendInput` failure.
+//! * [`perform_desktop`] is the separate, explicit full-desktop mode:
+//!   physical screen coordinates over every monitor (negative origins and
+//!   inter-monitor gaps included), key chords, middle clicks and chunked
+//!   scrolls - with the same grant discipline plus a hard refusal to
+//!   target `PixPilot` consent surfaces. [`desktop_bounds`] reports the
+//!   geometry that mode accepts and [`validate_desktop_key`] shares its
+//!   key-chord grammar with the MCP argument parser.
 //!
 //! Coordinates are physical pixels relative to the client area of the
 //! authorized window. Call [`init_dpi`] once before creating any UI so the
@@ -69,6 +76,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WHEEL_DELTA, WS_EX_APPWINDOW,
     WS_EX_TOOLWINDOW, WindowFromPoint,
 };
+
+mod desktop;
+pub use desktop::{desktop_bounds, perform_desktop, validate_desktop_key};
 
 /// Maximum UTF-16 code units accepted by [`Action::Text`].
 const MAX_TEXT_UNITS: usize = 512;

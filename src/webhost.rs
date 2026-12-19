@@ -45,11 +45,11 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SW_MAXIMIZE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_GETMINMAXINFO, WM_HOTKEY, WM_KILLFOCUS, WM_MOVE, WM_SETFOCUS, WM_SIZE,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    GetMessageW, IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, PostMessageW, RegisterClassExW,
+    SW_MAXIMIZE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KILLFOCUS, WM_MOVE, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 
@@ -583,12 +583,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_DESTROY => {
-                // Tear WebView2 down: browser processes exit with us.
+                // Tear WebView2 down: browser processes exit with the
+                // window. The process keeps running (tray mode): the
+                // caller decides when to quit via its own message loop.
                 if let Some(h) = HOST.with(|h| h.borrow_mut().take()) {
                     let _ = h.controller.Close();
                 }
                 HWND_V.with(|v| v.set(0));
-                PostQuitMessage(0);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

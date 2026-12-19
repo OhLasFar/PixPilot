@@ -183,26 +183,30 @@ jobs:
           # PixPilot $tag
 
           Optional standalone companion to PixTray for explicitly
-          user-authorized agent input control on Windows. Consent is
-          per-window, time-boxed, revocable at any moment with
-          Ctrl+Alt+F10, and never granted automatically.
+          user-authorized agent input control on Windows. Consent is a
+          single local toggle: the whole desktop, always until stopped,
+          revocable at any moment with Ctrl+Alt+F10 or the pink banner,
+          and never granted automatically.
 
           ## Quickstart
 
           1. Run ``PixPilot-setup-$tag.exe`` (per-user install, no admin
              rights) or unzip ``PixPilot-$tag-windows-x64.zip``.
-          2. Start ``PixPilot.exe``: the control center shows the MCP
-             server entry to paste into your agent client config:
+          2. Start ``PixPilot.exe``: a tray icon appears. Open the
+             control window (tray menu or double-click) and paste the
+             shown MCP server entry into your agent client config:
 
              ``{ "mcpServers": { "pixpilot": { "command": "C:\\Users\\you\\AppData\\Local\\Programs\\PixPilot\\PixPilot.exe", "args": ["mcp"] } } }``
 
-          3. Close the setup window and restart the client. In the new
-             PixPilot window, pick a target window and a time limit,
-             press **Grant control** and tick the consent box. Stop any
-             time with **Stop now** or **Ctrl+Alt+F10**.
+          3. Flip **Agent control** on (tray menu or control window).
+             While armed the pink banner and the agent cursor ring stay
+             on screen. Stop any time: banner click, tray toggle,
+             Ctrl+Alt+F10 or the `stop` tool.
 
-          Installing grants nothing: no input is ever sent without an
-          explicit, time-boxed consent session.
+          Installing grants nothing: no input is ever sent without the
+          explicit, local toggle. An armed session lets the agent see
+          every monitor and act anywhere; only enable it for a client
+          you trust.
 
           Artifacts: ``PixPilot.exe`` (portable exe), the
           ``PixPilot-$tag-windows-x64.zip`` portable archive,

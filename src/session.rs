@@ -1,21 +1,58 @@
-//! In-memory authorization state for agent input sessions.
+//! File-backed authorization state for agent input sessions.
 //!
-//! Disabled by default: a fresh manager authorizes nothing. Consent is a
-//! single local click in the control window, scoped to one exact window id
-//! and a bounded time budget. A session can be stopped or revoked at any
-//! time and expires on its own. Nothing is persisted.
+//! Disabled by default: no file means nothing is authorized. Consent is a
+//! single local toggle (tray icon or control window) and is always the
+//! same grant: the whole desktop, until the user stops it with
+//! Ctrl+Alt+F10, the banner, the tray, the control window or the `stop`
+//! tool. There is no timer and no per-window scoping.
+//!
+//! The grant lives in `session.json` under `%LOCALAPPDATA%\PixPilot` so a
+//! resident tray instance and any `mcp` child process see the same truth.
+//! A revoked or replaced grant can never revive an action captured by an
+//! earlier generation, wherever it was written.
 
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Consent durations (seconds) the control UI is allowed to grant.
-pub const ALLOWED_TTL_SECS: [u64; 3] = [60, 300, 900];
+/// The explicit target of one consent grant. Kept for the tool surface:
+/// consent now only ever produces [`GrantScope::Desktop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantScope {
+    /// One exact window id, produced by `input::windows`.
+    Window(String),
+    /// The whole virtual desktop across all monitors.
+    Desktop,
+}
 
-/// Why a window id is not currently authorized.
+impl GrantScope {
+    /// Build a window scope from an exact window id.
+    #[must_use]
+    pub fn window(id: impl Into<String>) -> Self {
+        Self::Window(id.into())
+    }
+
+    /// The authorized window id, when this is a window grant.
+    #[must_use]
+    pub fn window_id(&self) -> Option<&str> {
+        match self {
+            Self::Window(id) => Some(id),
+            Self::Desktop => None,
+        }
+    }
+
+    /// `true` for a whole-desktop grant.
+    #[must_use]
+    pub fn is_desktop(&self) -> bool {
+        matches!(self, Self::Desktop)
+    }
+}
+
+/// Why a scope is not currently authorized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denial {
-    /// No consent was ever granted.
+    /// No consent was ever granted (no session file).
     NotRequested,
-    /// Consent was granted for a different window id.
+    /// Consent was granted for a different scope or window id.
     WrongTarget,
     /// The session's time budget elapsed.
     Expired,
@@ -23,117 +60,163 @@ pub enum Denial {
     Revoked,
 }
 
-/// A live authorization: the granted window id, the time left and the
-/// unique generation of the granting act.
+/// A live authorization: the granted scope, the time left (always `None`
+/// now: grants last until stop) and the unique generation of the
+/// granting act.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveGrant {
-    /// The exact window id the user authorized.
-    pub window_id: String,
-    /// Time left before the grant expires.
-    pub remaining: Duration,
-    /// Unique id of this granting act. A stop plus a re-grant, even to the
-    /// same window, produces a new generation, so a grant captured before
-    /// scheduling an action can never be revived by later consent.
+    /// The exact scope the user authorized.
+    pub scope: GrantScope,
+    /// Time left before the grant expires; `None` means until stop.
+    pub remaining: Option<Duration>,
+    /// Unique id of this granting act. A stop plus a re-grant produces a
+    /// new generation, so a grant captured before scheduling an action
+    /// can never be revived by later consent.
     pub generation: u64,
 }
 
-/// In-memory authorization state machine.
-///
-/// Sessions are disabled by default: a fresh manager authorizes nothing.
-/// Only the local control UI calls [`Self::grant`]; the agent-facing side
-/// can only query or stop.
-#[derive(Debug, Default)]
-pub struct SessionManager {
-    state: State,
-    next_generation: u64,
-}
-
-#[derive(Debug, Default)]
-enum State {
-    #[default]
-    Idle,
-    Active {
-        window_id: String,
-        expires_at: Instant,
-        generation: u64,
-    },
+/// What `session.json` holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disk {
+    /// `{"generation":g,"state":"active"}`
+    Active { generation: u64 },
+    /// `{"generation":g,"state":"revoked"}`
     Revoked,
 }
 
+/// Authorization state shared through the `session.json` file between
+/// every `PixPilot` process (resident tray, `mcp` children, tests).
+///
+/// Only the local UI calls [`Self::grant`]; the agent-facing side can
+/// only query or stop. Reads hit the file on every call so a grant made
+/// or revoked by another process is honored at the next check.
+#[derive(Debug)]
+pub struct SessionManager {
+    /// `session.json` path; `None` detaches the manager (headless mode or
+    /// a missing profile dir): nothing can ever be granted.
+    file: Option<PathBuf>,
+}
+
 impl SessionManager {
-    /// Create a manager with no authorization (disabled by default).
+    /// The shared manager on the user's profile session file.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let dir = std::env::var_os("LOCALAPPDATA")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("PixPilot");
+        Self::at(dir.join("session.json"))
     }
 
-    /// Grant consent to control `window_id` for up to `ttl`.
-    ///
-    /// Replaces any earlier state (each call is a fresh local consent).
-    /// Returns `false` if the expiry time overflows, in which case nothing
-    /// is granted (fail closed).
-    pub fn grant(&mut self, window_id: &str, ttl: Duration, now: Instant) -> bool {
-        let (Some(expires_at), Some(generation)) =
-            (now.checked_add(ttl), self.next_generation.checked_add(1))
-        else {
+    /// A manager on an explicit file (tests, isolated profiles).
+    #[must_use]
+    pub fn at(path: PathBuf) -> Self {
+        Self { file: Some(path) }
+    }
+
+    /// A manager that grants and authorizes nothing (mcp --headless).
+    #[must_use]
+    pub fn detached() -> Self {
+        Self { file: None }
+    }
+
+    /// Read the file. Missing or malformed content means nothing was ever
+    /// granted (fail closed).
+    fn load(&self) -> Option<Disk> {
+        let file = self.file.as_ref()?;
+        let text = std::fs::read_to_string(file).ok()?;
+        let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        let generation = v.get("generation")?.as_u64()?;
+        match v.get("state")?.as_str()? {
+            "active" => Some(Disk::Active { generation }),
+            "revoked" => Some(Disk::Revoked),
+            _ => None,
+        }
+    }
+
+    /// Atomically replace the file (write to a temp file, then rename).
+    fn store(&self, disk: Disk) -> bool {
+        let Some(file) = self.file.as_ref() else {
             return false;
         };
-        self.next_generation = generation;
-        self.state = State::Active {
-            window_id: window_id.to_string(),
-            expires_at,
-            generation,
+        let body = match disk {
+            Disk::Active { generation } => {
+                format!(r#"{{"generation":{generation},"state":"active"}}"#)
+            }
+            Disk::Revoked => String::from(r#"{"generation":0,"state":"revoked"}"#),
         };
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_err()
+        {
+            return false;
+        }
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, &body).is_err() || std::fs::rename(&tmp, file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
         true
+    }
+
+    /// A generation unique across processes and granting acts: the unix
+    /// millisecond stamp carries this process's id in the low bits.
+    fn new_generation() -> u64 {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let pid = u8::try_from(std::process::id() & 0xFF).unwrap_or(0);
+        (ms << 8) | u64::from(pid)
+    }
+
+    /// Grant consent to the whole desktop, until stopped.
+    ///
+    /// Returns `false` for anything else: a window scope or a timed grant
+    /// is no longer grantable (consent is always unlimited), and on I/O
+    /// failure: fail closed.
+    pub fn grant(&mut self, scope: &GrantScope, ttl: Option<Duration>, _now: Instant) -> bool {
+        if !scope.is_desktop() || ttl.is_some() {
+            return false;
+        }
+        self.store(Disk::Active {
+            generation: Self::new_generation(),
+        })
     }
 
     /// Stop or revoke the session immediately. Returns `false` if nothing
     /// was active.
     pub fn revoke(&mut self) -> bool {
-        if matches!(self.state, State::Active { .. }) {
-            self.state = State::Revoked;
-            return true;
+        if matches!(self.load(), Some(Disk::Active { .. })) {
+            return self.store(Disk::Revoked);
         }
         false
     }
 
-    /// Check whether `window_id` is currently authorized.
+    /// Check whether `scope` is currently authorized.
     ///
     /// # Errors
-    /// Returns the [`Denial`] explaining why the window is not authorized;
-    /// on success returns the remaining time budget.
-    pub fn check(&self, window_id: &str, now: Instant) -> Result<Duration, Denial> {
-        match &self.state {
-            State::Idle => Err(Denial::NotRequested),
-            State::Revoked => Err(Denial::Revoked),
-            State::Active {
-                window_id: granted,
-                expires_at,
-                ..
-            } => {
-                if now >= *expires_at {
-                    Err(Denial::Expired)
-                } else if granted != window_id {
-                    Err(Denial::WrongTarget)
+    /// Returns the [`Denial`] explaining why the scope is not authorized;
+    /// on success returns `None` (grants never expire).
+    pub fn check(&self, scope: &GrantScope, _now: Instant) -> Result<Option<Duration>, Denial> {
+        match self.load() {
+            None => Err(Denial::NotRequested),
+            Some(Disk::Revoked) => Err(Denial::Revoked),
+            Some(Disk::Active { .. }) => {
+                if scope.is_desktop() {
+                    Ok(None)
                 } else {
-                    Ok(*expires_at - now)
+                    Err(Denial::WrongTarget)
                 }
             }
         }
     }
 
-    /// The live grant (window id + remaining time), if any and unexpired.
+    /// The live grant (always desktop + indefinite), if the file is armed.
     #[must_use]
-    pub fn authorized(&self, now: Instant) -> Option<ActiveGrant> {
-        match &self.state {
-            State::Active {
-                window_id,
-                expires_at,
+    pub fn authorized(&self, _now: Instant) -> Option<ActiveGrant> {
+        match self.load() {
+            Some(Disk::Active { generation }) => Some(ActiveGrant {
+                scope: GrantScope::Desktop,
+                remaining: None,
                 generation,
-            } if now < *expires_at => Some(ActiveGrant {
-                window_id: window_id.clone(),
-                remaining: *expires_at - now,
-                generation: *generation,
             }),
             _ => None,
         }
@@ -141,129 +224,186 @@ impl SessionManager {
 
     /// `true` while the exact granting act `generation` is still active.
     ///
-    /// Unlike [`Self::is_authorized`], this pins one grant: a revoke or a
-    /// later grant (even to the same window) makes `generation` stale.
+    /// A revoke or a later grant (even to the same target) makes
+    /// `generation` stale, in any process.
     #[must_use]
-    pub fn is_live(&self, generation: u64, now: Instant) -> bool {
-        matches!(
-            &self.state,
-            State::Active {
-                generation: g,
-                expires_at,
-                ..
-            } if *g == generation && now < *expires_at
-        )
+    pub fn is_live(&self, generation: u64, _now: Instant) -> bool {
+        matches!(self.load(), Some(Disk::Active { generation: g }) if g == generation)
     }
 
-    /// `true` if `window_id` is currently authorized.
+    /// `true` if `scope` is currently authorized.
     #[must_use]
-    pub fn is_authorized(&self, window_id: &str, now: Instant) -> bool {
-        self.check(window_id, now).is_ok()
+    pub fn is_authorized(&self, scope: &GrantScope, now: Instant) -> bool {
+        self.check(scope, now).is_ok()
+    }
+
+    /// `true` if the exact window id is currently authorized. Window
+    /// grants no longer exist, so this is always `false`.
+    #[must_use]
+    pub fn is_authorized_window(&self, window_id: &str, now: Instant) -> bool {
+        self.is_authorized(&GrantScope::window(window_id), now)
+    }
+
+    /// `true` if the whole desktop is currently authorized.
+    #[must_use]
+    pub fn is_desktop_authorized(&self, now: Instant) -> bool {
+        self.is_authorized(&GrantScope::Desktop, now)
+    }
+}
+
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
-    const WIN: &str = "0x3A0B2";
+    fn mgr(tag: &str) -> (SessionManager, PathBuf) {
+        let dir = std::env::temp_dir()
+            .join("pixpilot-session-test")
+            .join(format!("{}-{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        (SessionManager::at(dir.join("session.json")), dir)
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn disabled_by_default() {
-        let mgr = SessionManager::new();
-        assert_eq!(mgr.check(WIN, Instant::now()), Err(Denial::NotRequested));
-        assert!(mgr.authorized(Instant::now()).is_none());
-    }
-
-    #[test]
-    fn grant_scoped_to_window_and_time() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        assert!(mgr.grant(WIN, Duration::from_secs(60), now));
-        assert!(mgr.is_authorized(WIN, now + Duration::from_secs(59)));
+        let (m, dir) = mgr("idle");
         assert_eq!(
-            mgr.check(WIN, now + Duration::from_secs(60)),
-            Err(Denial::Expired)
+            m.check(&GrantScope::Desktop, Instant::now()),
+            Err(Denial::NotRequested)
         );
-        let g = mgr.authorized(now + Duration::from_secs(30)).unwrap();
-        assert_eq!(g.window_id, WIN);
-        assert_eq!(g.remaining, Duration::from_secs(30));
+        assert!(m.authorized(Instant::now()).is_none());
+        cleanup(&dir);
     }
 
     #[test]
-    fn denies_other_windows() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        assert_eq!(mgr.check("0xBEEF", now), Err(Denial::WrongTarget));
+    fn detached_never_grants() {
+        let mut m = SessionManager::detached();
+        assert!(!m.grant(&GrantScope::Desktop, None, Instant::now()));
+        assert!(m.authorized(Instant::now()).is_none());
+        assert!(!m.revoke());
     }
 
     #[test]
-    fn revocation_stops_active_session() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        assert!(mgr.revoke());
-        assert_eq!(mgr.check(WIN, now), Err(Denial::Revoked));
-        assert!(!mgr.revoke());
-        assert!(mgr.authorized(now).is_none());
+    fn desktop_grant_is_indefinite() {
+        let (mut m, dir) = mgr("desk");
+        assert!(m.grant(&GrantScope::Desktop, None, Instant::now()));
+        assert!(m.is_desktop_authorized(Instant::now()));
+        assert_eq!(m.check(&GrantScope::Desktop, Instant::now()), Ok(None));
+        let g = m.authorized(Instant::now()).unwrap();
+        assert_eq!(g.scope, GrantScope::Desktop);
+        assert_eq!(g.remaining, None);
+        cleanup(&dir);
     }
 
     #[test]
-    fn grant_after_revoke_is_fresh_consent() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        mgr.revoke();
-        assert!(mgr.grant(WIN, Duration::from_secs(300), now));
-        assert!(mgr.is_authorized(WIN, now));
+    fn window_scope_is_no_longer_grantable() {
+        let (mut m, dir) = mgr("win");
+        assert!(!m.grant(&GrantScope::window("0x1"), None, Instant::now()));
+        assert!(!m.grant(
+            &GrantScope::Desktop,
+            Some(Duration::from_secs(60)),
+            Instant::now()
+        ));
+        assert_eq!(
+            m.check(&GrantScope::Desktop, Instant::now()),
+            Err(Denial::NotRequested)
+        );
+        cleanup(&dir);
     }
 
     #[test]
-    fn grant_with_expiry_overflow_fails_closed() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        assert!(!mgr.grant(WIN, Duration::from_secs(u64::MAX), now));
-        assert_eq!(mgr.check(WIN, now), Err(Denial::NotRequested));
+    fn an_active_grant_denies_window_checks() {
+        let (mut m, dir) = mgr("deny-win");
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        assert_eq!(
+            m.check(&GrantScope::window("0xBEEF"), Instant::now()),
+            Err(Denial::WrongTarget)
+        );
+        assert!(!m.is_authorized_window("0xBEEF", Instant::now()));
+        cleanup(&dir);
     }
 
     #[test]
-    fn allowed_ttls() {
-        assert_eq!(ALLOWED_TTL_SECS, [60, 300, 900]);
+    fn revocation_stops_the_session() {
+        let (mut m, dir) = mgr("revoke");
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        assert!(m.revoke());
+        assert_eq!(
+            m.check(&GrantScope::Desktop, Instant::now()),
+            Err(Denial::Revoked)
+        );
+        assert!(!m.revoke());
+        assert!(m.authorized(Instant::now()).is_none());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_second_process_sees_the_same_grant() {
+        let (mut a, dir) = mgr("shared");
+        let b = SessionManager::at(dir.join("session.json"));
+        a.grant(&GrantScope::Desktop, None, Instant::now());
+        assert!(b.is_desktop_authorized(Instant::now()));
+        assert_eq!(
+            b.authorized(Instant::now()).unwrap().generation,
+            a.authorized(Instant::now()).unwrap().generation
+        );
+        cleanup(&dir);
     }
 
     #[test]
     fn each_grant_gets_a_fresh_generation() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        let g1 = mgr.authorized(now).unwrap().generation;
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        let g2 = mgr.authorized(now).unwrap().generation;
+        let (mut m, dir) = mgr("gen");
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        let g1 = m.authorized(Instant::now()).unwrap().generation;
+        std::thread::sleep(Duration::from_millis(2));
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        let g2 = m.authorized(Instant::now()).unwrap().generation;
         assert_ne!(g1, g2);
-        assert!(mgr.is_live(g2, now));
-        assert!(!mgr.is_live(g1, now));
+        assert!(m.is_live(g2, Instant::now()));
+        assert!(!m.is_live(g1, Instant::now()));
+        cleanup(&dir);
     }
 
     #[test]
-    fn regrant_same_window_does_not_revive_a_captured_grant() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        let captured = mgr.authorized(now).unwrap().generation;
-        mgr.revoke();
-        mgr.grant(WIN, Duration::from_secs(300), now);
-        assert!(!mgr.is_live(captured, now));
-        assert!(mgr.is_authorized(WIN, now));
+    fn a_captured_grant_dies_on_revoke_and_regrant() {
+        let (mut m, dir) = mgr("stale");
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        let captured = m.authorized(Instant::now()).unwrap().generation;
+        m.revoke();
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        assert!(!m.is_live(captured, Instant::now()));
+        assert!(m.is_desktop_authorized(Instant::now()));
+        cleanup(&dir);
     }
 
     #[test]
-    fn is_live_expires_with_the_grant() {
-        let mut mgr = SessionManager::new();
-        let now = Instant::now();
-        mgr.grant(WIN, Duration::from_secs(60), now);
-        let g = mgr.authorized(now).unwrap().generation;
-        assert!(mgr.is_live(g, now + Duration::from_secs(59)));
-        assert!(!mgr.is_live(g, now + Duration::from_secs(60)));
+    fn a_malformed_file_fails_closed() {
+        let (m, dir) = mgr("bad");
+        std::fs::write(dir.join("session.json"), "{not json").unwrap();
+        assert_eq!(
+            m.check(&GrantScope::Desktop, Instant::now()),
+            Err(Denial::NotRequested)
+        );
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn grant_survives_a_partial_write() {
+        let (mut m, dir) = mgr("crash");
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        // A torn tmp file from a crashed write must not mask the grant.
+        std::fs::write(dir.join("session.json.tmp"), "{torn").unwrap();
+        assert!(m.is_desktop_authorized(Instant::now()));
+        cleanup(&dir);
     }
 }

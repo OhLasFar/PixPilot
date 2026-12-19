@@ -1,8 +1,8 @@
-//! MCP stdio server (rmcp) for agent mouse and keyboard control.
+//! MCP stdio server (rmcp) for scoped agent mouse and keyboard control.
 //!
 //! Disabled by consent, not by a flag: every input tool fails closed with
-//! `NOT_AUTHORIZED` until the local user grants a session in the `PixPilot`
-//! window. The server itself runs from process start in `mcp` mode (so
+//! `NOT_AUTHORIZED` until the local user grants a window or desktop session
+//! in the `PixPilot` window. The server itself runs from process start in `mcp` mode (so
 //! `initialize`, `tools/list` and `status` always answer), including in
 //! `--headless` where granting is impossible by construction.
 //!
@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, TryLockError};
 use std::time::Instant;
 
+use base64::Engine as _;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -21,16 +22,13 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
+use crate::desktop_data;
 use crate::input::{self, Action};
-use crate::session::ActiveGrant;
+use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control of ONE window, only \
-while the local user keeps it authorized in the PixPilot window (Ctrl+Alt+F10 stops you \
-instantly). Call status first. If state is \"disabled\", stop: you cannot request consent \
-yourself; only the user can grant it, for one window and a limited time. All positions are \
-client-relative pixels inside the authorized window's client area. Never type secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -48,8 +46,11 @@ const KEYS: [&str; 12] = [
     "space",
 ];
 
-/// Buttons accepted by `click`.
+/// Buttons accepted by `click` for a window grant.
 const BUTTONS: [&str; 3] = ["left", "right", "double"];
+
+/// Buttons accepted by `click` for a desktop grant.
+const DESKTOP_BUTTONS: [&str; 4] = ["left", "right", "double", "middle"];
 
 /// The MCP server bound to this process's shared consent state.
 #[derive(Clone)]
@@ -96,74 +97,159 @@ impl PilotServer {
                 Err(e) => eprintln!("PixPilot mcp: serve: {e}"),
             }
             // Disconnect (or a failed handshake), before the runtime is
-            // torn down: no grant may land from now on, revoke any live
-            // session, then give an in-flight action a bounded window to
-            // release held buttons or keys.
+            // torn down: no action may land from now on. The armed grant
+            // in session.json survives: it is the user's consent, not
+            // the client's session; a new mcp process picks it right up.
+            // Give an in-flight action a bounded window to release held
+            // buttons or keys.
             shared.connected.store(false, Ordering::SeqCst);
-            if let Ok(mut s) = shared.session.lock() {
-                s.revoke();
-            }
             state::drain_actions(&shared);
         });
         0
     }
 
-    /// `status`: `{"state":"disabled"}` or, only while a grant lives,
-    /// `{"state":"active",window,client:{width,height},remaining_seconds}`.
-    /// No other windows are ever exposed.
-    fn status(&self) -> CallToolResult {
-        let grant = self
-            .shared
+    /// The currently live grant, if any.
+    fn current_grant(&self) -> Option<ActiveGrant> {
+        self.shared
             .session
             .lock()
             .ok()
-            .and_then(|s| s.authorized(Instant::now()));
-        let Some(g) = grant else {
-            return json_result(&json!({"state": "disabled"}));
+            .and_then(|s| s.authorized(Instant::now()))
+    }
+
+    /// A currently live whole-desktop grant, or a tool-level error.
+    fn desktop_grant(&self) -> Result<ActiveGrant, (String, String)> {
+        match self.current_grant() {
+            Some(g) if g.scope.is_desktop() => Ok(g),
+            _ => Err((
+                "NOT_AUTHORIZED".to_string(),
+                "desktop consent is not active".to_string(),
+            )),
+        }
+    }
+
+    /// `status`: `{"state":"disabled","scope":null}` or, only while a
+    /// grant lives, an active scope plus its target geometry. Window
+    /// geometry stays client-relative; desktop geometry is the virtual
+    /// screen across all monitors. `remaining_seconds` is null for a grant
+    /// that lasts until the user stops it.
+    fn status(&self) -> CallToolResult {
+        let Some(g) = self.current_grant() else {
+            return json_result(&json!({"state": "disabled", "scope": null}));
         };
-        if let Ok(w) = input::lookup(&g.window_id) {
-            let client = json!({"width": w.width, "height": w.height});
-            json_result(&json!({
+        let remaining = g.remaining.map(|r| r.as_secs());
+        match &g.scope {
+            GrantScope::Window(id) => {
+                if let Ok(w) = input::lookup(id) {
+                    let client = json!({"width": w.width, "height": w.height});
+                    json_result(&json!({
+                        "state": "active",
+                        "scope": "window",
+                        "window": w,
+                        "client": client,
+                        "desktop": null,
+                        "remaining_seconds": remaining,
+                    }))
+                } else {
+                    // The authorized window went away: revoke (target loss)
+                    // and report disabled.
+                    revoke_and_notify(&self.shared);
+                    json_result(&json!({"state": "disabled", "scope": null}))
+                }
+            }
+            GrantScope::Desktop => json_result(&json!({
                 "state": "active",
-                "window": w,
-                "client": client,
-                "remaining_seconds": g.remaining.as_secs(),
-            }))
-        } else {
-            // The authorized window went away: revoke (target loss)
-            // and report disabled.
-            revoke_and_notify(&self.shared);
-            json_result(&json!({"state": "disabled"}))
+                "scope": "desktop",
+                "window": null,
+                "client": null,
+                "desktop": input::desktop_bounds(),
+                "remaining_seconds": remaining,
+            })),
         }
     }
 
     /// `stop`: the agent ends the session early. Always succeeds.
     fn stop(&self) -> CallToolResult {
         revoke_and_notify(&self.shared);
-        json_result(&json!({"state": "disabled"}))
+        json_result(&json!({"state": "disabled", "scope": null}))
     }
 
-    /// Run one input action against the authorized window. The grant is
-    /// captured before scheduling so a stale consent can never be revived;
-    /// on the blocking thread the action is serialized via `action_lock`
-    /// so a UI/hotkey revocation can interleave with a drag or a text
-    /// injection.
-    async fn perform(&self, action: Action) -> CallToolResult {
-        // Fail fast before queueing: no live grant, no scheduled input.
-        let grant = self
-            .shared
-            .session
-            .lock()
-            .ok()
-            .and_then(|s| s.authorized(Instant::now()));
-        let Some(grant) = grant else {
-            return error_result("NOT_AUTHORIZED", "no active consent session");
-        };
+    /// Run one input action against the captured grant. The grant is
+    /// captured before argument validation and scheduling so a later grant
+    /// can never widen or revive this action.
+    async fn perform(&self, grant: ActiveGrant, action: Action) -> CallToolResult {
         let shared = Arc::clone(&self.shared);
-        match tokio::task::spawn_blocking(move || run_action(&shared, grant, action)).await {
+        match tokio::task::spawn_blocking(move || run_action(&shared, &grant, action)).await {
             Ok(Ok(())) => json_result(&json!({"ok": true})),
             Ok(Err((code, msg))) => error_result(&code, &msg),
             Err(e) => error_result("INTERNAL", &e.to_string()),
+        }
+    }
+
+    /// Run one desktop data call under the same action lock and exact
+    /// grant generation as input. Sensitive results are checked again
+    /// before they are returned; side-effect calls pass the live callback
+    /// through to the backend so it can stop before each OS mutation.
+    async fn desktop_call<T, F>(&self, sensitive: bool, f: F) -> Result<T, (String, String)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+    {
+        let grant = self.desktop_grant()?;
+        let shared = Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || run_desktop_data(&shared, &grant, sensitive, f))
+            .await
+            .map_err(|e| ("INTERNAL".to_string(), e.to_string()))?
+    }
+
+    async fn clipboard_read(&self) -> CallToolResult {
+        match self
+            .desktop_call(true, |authorized| {
+                let text = desktop_data::read_text(authorized)?;
+                Ok(json_result(&json!({"text": text})))
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err((code, msg)) => error_result(&code, &msg),
+        }
+    }
+
+    async fn clipboard_write(&self, text: String) -> CallToolResult {
+        match self
+            .desktop_call(false, move |authorized| {
+                desktop_data::write_text(&text, authorized)
+            })
+            .await
+        {
+            Ok(()) => json_result(&json!({"ok": true})),
+            Err((code, msg)) => error_result(&code, &msg),
+        }
+    }
+
+    async fn clipboard_files(&self, paths: Vec<String>) -> CallToolResult {
+        let count = paths.len();
+        match self
+            .desktop_call(false, move |authorized| {
+                desktop_data::write_files(&paths, authorized)
+            })
+            .await
+        {
+            Ok(()) => json_result(&json!({"ok": true, "count": count})),
+            Err((code, msg)) => error_result(&code, &msg),
+        }
+    }
+
+    async fn screenshot(&self) -> CallToolResult {
+        match self
+            .desktop_call(true, |authorized| {
+                let png = desktop_data::screenshot(authorized)?;
+                Ok(base64::engine::general_purpose::STANDARD.encode(png))
+            })
+            .await
+        {
+            Ok(image) => CallToolResult::success(vec![ContentBlock::image(image, "image/png")]),
+            Err((code, msg)) => error_result(&code, &msg),
         }
     }
 }
@@ -180,45 +266,82 @@ fn internal() -> (String, String) {
     ("INTERNAL".to_string(), "poisoned lock".to_string())
 }
 
-/// Serialized input path. Only ever targets the single authorized window.
-///
-/// `grant` was captured before scheduling; it is revalidated here, after
-/// serialization, by exact generation so a stop plus a re-grant (even to
-/// the same window) cannot revive this action. Concurrent actions are
-/// rejected as busy rather than queued across a possible grant boundary.
-fn run_action(shared: &Shared, grant: ActiveGrant, action: Action) -> Result<(), (String, String)> {
-    let _guard = match shared.action_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::WouldBlock) => {
-            return Err((
-                "BUSY".to_string(),
-                "another input action is in progress".to_string(),
-            ));
-        }
-        Err(TryLockError::Poisoned(_)) => return Err(internal()),
-    };
-    let generation = grant.generation;
-    if !shared
+/// `true` while the exact granting act is still active.
+fn grant_is_live(shared: &Shared, generation: u64) -> bool {
+    shared
         .session
         .lock()
-        .map_err(|_| internal())?
-        .is_live(generation, Instant::now())
-    {
-        return Err((
-            "NOT_AUTHORIZED".to_string(),
-            "the consent session ended or was replaced".to_string(),
-        ));
+        .is_ok_and(|s| s.is_live(generation, Instant::now()))
+}
+
+fn stale_grant() -> (String, String) {
+    (
+        "NOT_AUTHORIZED".to_string(),
+        "the consent session ended or was replaced".to_string(),
+    )
+}
+
+fn action_guard(shared: &Shared) -> Result<std::sync::MutexGuard<'_, ()>, (String, String)> {
+    match shared.action_lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::WouldBlock) => Err((
+            "BUSY".to_string(),
+            "another input action is in progress".to_string(),
+        )),
+        Err(TryLockError::Poisoned(_)) => Err(internal()),
     }
-    let id = grant.window_id;
+}
+
+/// Serialized input path. It only targets the exact scope captured before
+/// argument validation and scheduling.
+///
+/// `grant` is revalidated here, after serialization, by exact generation
+/// so a stop plus a re-grant (even to the same target) cannot revive this
+/// action. Concurrent actions are rejected as busy rather than queued
+/// across a possible grant boundary.
+fn run_action(
+    shared: &Shared,
+    grant: &ActiveGrant,
+    action: Action,
+) -> Result<(), (String, String)> {
+    let _guard = action_guard(shared)?;
+    let generation = grant.generation;
+    if !grant_is_live(shared, generation) {
+        return Err(stale_grant());
+    }
     // The callback lets perform abort mid-drag / mid-text the instant the
     // exact captured grant is revoked, replaced or expires.
-    input::perform(&id, action, &|| {
-        shared
-            .session
-            .lock()
-            .is_ok_and(|s| s.is_live(generation, Instant::now()))
-    })
+    let authorized = || grant_is_live(shared, generation);
+    match &grant.scope {
+        GrantScope::Window(id) => input::perform(id, action, &authorized),
+        GrantScope::Desktop => input::perform_desktop(action, &authorized),
+    }
     .map_err(|e| ("INPUT_FAILED".to_string(), e))
+}
+
+/// Serialized desktop clipboard / screenshot path. The exact grant is
+/// checked before the call; sensitive results are dropped if the grant
+/// ended while the backend was reading the screen or clipboard.
+fn run_desktop_data<T, F>(
+    shared: &Shared,
+    grant: &ActiveGrant,
+    sensitive: bool,
+    f: F,
+) -> Result<T, (String, String)>
+where
+    F: FnOnce(&dyn Fn() -> bool) -> Result<T, String>,
+{
+    let _guard = action_guard(shared)?;
+    let generation = grant.generation;
+    if !grant.scope.is_desktop() || !grant_is_live(shared, generation) {
+        return Err(stale_grant());
+    }
+    let authorized = || grant_is_live(shared, generation);
+    let result = f(&authorized).map_err(|e| ("DESKTOP_FAILED".to_string(), e))?;
+    if sensitive && !grant_is_live(shared, generation) {
+        return Err(stale_grant());
+    }
+    Ok(result)
 }
 
 /// Tool-level error the agent can read (`isError` set).
@@ -248,16 +371,21 @@ fn str_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing or invalid string `{name}`"))
 }
 
-/// Validate arguments into an [`Action`]. Returns a readable message on
-/// any rejection; the error reaches the model as `INVALID_ARGUMENT`.
-fn parse_action(name: &str, args: &Value) -> Result<Action, String> {
+/// Validate arguments into an [`Action`] for the already-captured grant
+/// scope. Returns a readable message on any rejection; the error reaches
+/// the model as `INVALID_ARGUMENT`. The scope is fixed before validation,
+/// so a later desktop grant cannot widen a window-scoped request.
+fn parse_action(name: &str, args: &Value, scope: &GrantScope) -> Result<Action, String> {
+    let desktop = scope.is_desktop();
     match name {
         "move_mouse" => Ok(Action::Move(int(args, "x")?, int(args, "y")?)),
         "click" => {
             let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
-            if !BUTTONS.contains(&button) {
+            let allowed: &[&str] = if desktop { &DESKTOP_BUTTONS } else { &BUTTONS };
+            if !allowed.contains(&button) {
                 return Err(format!(
-                    "invalid button `{button}`; expected left, right or double"
+                    "invalid button `{button}`; expected {}",
+                    allowed.join(", ")
                 ));
             }
             Ok(Action::Click(
@@ -287,17 +415,41 @@ fn parse_action(name: &str, args: &Value) -> Result<Action, String> {
         }
         "press_key" => {
             let key = str_arg(args, "key")?;
-            if KEYS.contains(&key) {
-                Ok(Action::Key(key.to_string()))
-            } else {
-                Err(format!(
+            if desktop {
+                input::validate_desktop_key(key)?;
+            } else if !KEYS.contains(&key) {
+                return Err(format!(
                     "invalid key `{key}`; expected one of {}",
                     KEYS.join(", ")
-                ))
+                ));
             }
+            Ok(Action::Key(key.to_string()))
         }
         _ => Err(format!("unknown action {name}")),
     }
+}
+
+/// Decode `paths` for `clipboard_files`. Entries must be non-empty
+/// absolute local paths; the backend performs the final OS validation.
+fn paths_arg(args: &Value) -> Result<Vec<String>, String> {
+    let paths = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .ok_or_else(|| String::from("missing or invalid `paths` array"))?;
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = path
+            .as_str()
+            .ok_or_else(|| String::from("`paths` entries must be strings"))?;
+        if path.is_empty() || !std::path::Path::new(path).is_absolute() {
+            return Err(String::from("`paths` entries must be absolute local paths"));
+        }
+        out.push(path.to_string());
+    }
+    if out.is_empty() {
+        return Err(String::from("`paths` must contain at least one path"));
+    }
+    Ok(out)
 }
 
 #[allow(clippy::needless_pass_by_value)] // called with json! literals
@@ -312,8 +464,8 @@ fn obj(props: Value, required: &[&str]) -> Value {
 
 fn point_props() -> Value {
     json!({
-        "x": {"type": "integer", "description": "Client-relative x in pixels."},
-        "y": {"type": "integer", "description": "Client-relative y in pixels."},
+        "x": {"type": "integer", "description": "X in pixels (window: client-relative; desktop: virtual-screen absolute)."},
+        "y": {"type": "integer", "description": "Y in pixels (window: client-relative; desktop: virtual-screen absolute)."},
     })
 }
 
@@ -331,6 +483,30 @@ fn window_schema() -> Value {
     })
 }
 
+fn desktop_schema() -> Value {
+    let rect = json!({
+        "type": "object",
+        "properties": {
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+        },
+        "required": ["x", "y", "width", "height"],
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "x": {"type": "integer"},
+            "y": {"type": "integer"},
+            "width": {"type": "integer"},
+            "height": {"type": "integer"},
+            "monitors": {"type": "array", "items": rect},
+        },
+        "required": ["x", "y", "width", "height", "monitors"],
+    })
+}
+
 /// One catalogue entry.
 struct Def {
     name: &'static str,
@@ -339,6 +515,8 @@ struct Def {
     input: Value,
     output: Option<Value>,
     read_only: bool,
+    destructive: bool,
+    open_world: bool,
 }
 
 #[allow(clippy::too_many_lines)] // declarative catalogue, not logic
@@ -352,23 +530,24 @@ fn catalogue() -> Vec<Def> {
         "type": "object",
         "properties": {
             "state": {"type": "string", "enum": ["disabled", "active"]},
-            "window": window_schema(),
-            "client": size,
-            "remaining_seconds": {"type": "integer"},
+            "scope": {"type": ["string", "null"], "enum": ["window", "desktop", null]},
+            "window": {"anyOf": [window_schema(), {"type": "null"}]},
+            "client": {"anyOf": [size, {"type": "null"}]},
+            "desktop": {"anyOf": [desktop_schema(), {"type": "null"}]},
+            "remaining_seconds": {"type": ["integer", "null"]},
         },
-        "required": ["state"],
+        "required": ["state", "scope"],
     });
     vec![
         Def {
             name: "status",
             title: "Consent status",
-            desc: "Whether an input session is active. While active, also returns the \
-                   authorized window, its client size in physical pixels, and the seconds \
-                   remaining. While disabled, input tools fail; ask the user to grant \
-                   access in the PixPilot window instead of retrying.",
+            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until the user stops it. Only the user can grant access in PixPilot.",
             input: obj(json!({}), &[]),
             output: Some(status_out.clone()),
             read_only: true,
+            destructive: false,
+            open_world: false,
         },
         Def {
             name: "stop",
@@ -377,34 +556,40 @@ fn catalogue() -> Vec<Def> {
             input: obj(json!({}), &[]),
             output: Some(status_out),
             read_only: false,
+            destructive: false,
+            open_world: false,
         },
         Def {
             name: "move_mouse",
             title: "Move mouse",
-            desc: "Move the pointer to a client-relative position in the authorized window.",
+            desc: "Move the pointer. Window scope uses client-relative pixels; desktop scope uses absolute virtual-screen pixels.",
             input: obj(point_props(), &["x", "y"]),
             output: None,
             read_only: false,
+            destructive: true,
+            open_world: true,
         },
         Def {
             name: "click",
             title: "Click",
-            desc: "Click a client-relative position. `button`: left (default), right or double.",
+            desc: "Click a scoped position. `button`: left (default), right, double, or middle for a desktop grant.",
             input: obj(
                 json!({
-                    "x": {"type": "integer", "description": "Client-relative x in pixels."},
-                    "y": {"type": "integer", "description": "Client-relative y in pixels."},
-                    "button": {"type": "string", "enum": BUTTONS, "default": "left"},
+                    "x": {"type": "integer", "description": "X in scoped pixels."},
+                    "y": {"type": "integer", "description": "Y in scoped pixels."},
+                    "button": {"type": "string", "enum": DESKTOP_BUTTONS, "default": "left"},
                 }),
                 &["x", "y"],
             ),
             output: None,
             read_only: false,
+            destructive: true,
+            open_world: true,
         },
         Def {
             name: "drag",
             title: "Drag",
-            desc: "Drag with the left button held, from (x1,y1) to (x2,y2), client-relative.",
+            desc: "Drag with the left button held, from (x1,y1) to (x2,y2), in scoped pixels.",
             input: obj(
                 json!({
                     "x1": {"type": "integer"}, "y1": {"type": "integer"},
@@ -414,42 +599,131 @@ fn catalogue() -> Vec<Def> {
             ),
             output: None,
             read_only: false,
+            destructive: true,
+            open_world: true,
         },
         Def {
             name: "scroll",
             title: "Scroll",
-            desc: "Scroll at a client-relative position; `steps` is wheel steps \
+            desc: "Scroll at a scoped position; `steps` is wheel steps \
                    (negative scrolls down).",
             input: obj(
                 json!({
-                    "x": {"type": "integer", "description": "Client-relative x in pixels."},
-                    "y": {"type": "integer", "description": "Client-relative y in pixels."},
+                    "x": {"type": "integer", "description": "X in scoped pixels."},
+                    "y": {"type": "integer", "description": "Y in scoped pixels."},
                     "steps": {"type": "integer", "description": "Wheel steps (negative = down)."},
                 }),
                 &["x", "y", "steps"],
             ),
             output: None,
             read_only: false,
+            destructive: true,
+            open_world: true,
         },
         Def {
             name: "type_text",
             title: "Type text",
-            desc: "Type Unicode text into the authorized window at the focus.",
+            desc: "Type Unicode text at the focus of the authorized window or desktop.",
             input: obj(
                 json!({"text": {"type": "string", "description": "Text to type."}}),
                 &["text"],
             ),
             output: None,
             read_only: false,
+            destructive: true,
+            open_world: true,
         },
         Def {
             name: "press_key",
             title: "Press key",
-            desc: "Press a named key. One of: enter, tab, escape, backspace, delete, \
-                   left, right, up, down, home, end, space.",
-            input: obj(json!({"key": {"type": "string", "enum": KEYS}}), &["key"]),
+            desc: "Press a key. Window mode accepts enter, tab, escape, backspace, delete, arrows, home, end and space. Desktop mode also accepts letters, digits, function keys and shortcuts like ctrl+shift+s, alt+tab and win+e.",
+            input: obj(
+                json!({"key": {"type": "string", "description": "Key or desktop chord."}}),
+                &["key"],
+            ),
             output: None,
             read_only: false,
+            destructive: true,
+            open_world: true,
+        },
+        Def {
+            name: "clipboard_read",
+            title: "Read clipboard",
+            desc: "Read clipboard text. Requires an active desktop grant; fails for a window grant.",
+            input: obj(json!({}), &[]),
+            output: Some(obj(
+                json!({"text": {"type": "string", "description": "Clipboard text."}}),
+                &["text"],
+            )),
+            read_only: true,
+            destructive: false,
+            open_world: false,
+        },
+        Def {
+            name: "clipboard_write",
+            title: "Write clipboard",
+            desc: "Replace the clipboard with text. Requires an active desktop grant.",
+            input: obj(
+                json!({"text": {"type": "string", "description": "Text to place on the clipboard."}}),
+                &["text"],
+            ),
+            output: Some(obj(json!({"ok": {"type": "boolean"}}), &["ok"])),
+            read_only: false,
+            destructive: true,
+            open_world: false,
+        },
+        Def {
+            name: "clipboard_files",
+            title: "Copy files to clipboard",
+            desc: "Put absolute local file paths on the clipboard as a file drop. Requires an active desktop grant; use press_key ctrl+v to paste.",
+            input: obj(
+                json!({"paths": {"type": "array", "minItems": 1, "items": {"type": "string"}}}),
+                &["paths"],
+            ),
+            output: Some(obj(
+                json!({"ok": {"type": "boolean"}, "count": {"type": "integer"}}),
+                &["ok", "count"],
+            )),
+            read_only: false,
+            destructive: true,
+            open_world: false,
+        },
+        Def {
+            name: "screenshot",
+            title: "Screenshot desktop",
+            desc: "Capture all monitors as one PNG image. Requires an active desktop grant.",
+            input: obj(json!({}), &[]),
+            output: None,
+            read_only: true,
+            destructive: false,
+            open_world: false,
+        },
+        Def {
+            name: "report_bug",
+            title: "Prepare a PixPilot bug report",
+            desc: "When PixPilot itself misbehaves (a tool errors, hangs or returns something wrong), prepare a GitHub issue for its maintainers. Give your agent name and model so the maintainers know which agent found it. Returns a title and an English Markdown body with your description, your agent and model, PixPilot and system versions. PixPilot sends nothing: show the report to the user and, with their OK, file it with the returned gh command (body on stdin) or let them open the returned URL. Reports must be in English.",
+            input: obj(
+                json!({
+                    "title": {"type": "string", "maxLength": 120, "description": "Short English summary, e.g. \"move_mouse lands on the wrong monitor\""},
+                    "what_happened": {"type": "string", "maxLength": 4000, "description": "English: what you were doing, what PixPilot did, what you expected"},
+                    "tool": {"type": "string", "description": "The PixPilot tool that failed, if any"},
+                    "error": {"type": "string", "maxLength": 2000, "description": "Error code and message you got"},
+                    "agent": {"type": "string", "maxLength": 64, "description": "Your product name, e.g. \"Claude Code\", \"Devin\", \"Cursor\", \"Codex\""},
+                    "model": {"type": "string", "maxLength": 64, "description": "The exact model id you run on"}
+                }),
+                &["title", "what_happened", "agent", "model"],
+            ),
+            output: Some(json!({"type": "object", "properties": {
+                    "repo": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "labels": {"type": "array", "items": {"type": "string"}},
+                    "gh_command": {"type": "string"},
+                    "new_issue_url": {"type": "string"}
+                }, "required": ["repo", "title", "body", "gh_command", "new_issue_url"]})),
+            read_only: true,
+            destructive: false,
+            open_world: false,
         },
     ]
 }
@@ -468,8 +742,8 @@ fn tool_list() -> Vec<Tool> {
                 .with_annotations(
                     ToolAnnotations::with_title(d.title)
                         .read_only(d.read_only)
-                        .destructive(false)
-                        .open_world(false),
+                        .destructive(d.destructive)
+                        .open_world(d.open_world),
                 );
             if let Some(Value::Object(o)) = d.output {
                 tool = tool.with_raw_output_schema(Arc::new(o));
@@ -497,16 +771,39 @@ impl ServerHandler for PilotServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let result = match request.name.as_ref() {
             "status" => self.status(),
             "stop" => self.stop(),
             "move_mouse" | "click" | "drag" | "scroll" | "type_text" | "press_key" => {
-                match parse_action(&request.name, &args) {
-                    Ok(action) => self.perform(action).await,
-                    Err(e) => error_result("INVALID_ARGUMENT", &e),
+                match self.current_grant() {
+                    Some(grant) => match parse_action(&request.name, &args, &grant.scope) {
+                        Ok(action) => self.perform(grant, action).await,
+                        Err(e) => error_result("INVALID_ARGUMENT", &e),
+                    },
+                    None => error_result("NOT_AUTHORIZED", "no active consent session"),
+                }
+            }
+            "clipboard_read" => self.clipboard_read().await,
+            "clipboard_write" => match str_arg(&args, "text") {
+                Ok(text) => self.clipboard_write(text.to_string()).await,
+                Err(e) => error_result("INVALID_ARGUMENT", &e),
+            },
+            "clipboard_files" => match paths_arg(&args) {
+                Ok(paths) => self.clipboard_files(paths).await,
+                Err(e) => error_result("INVALID_ARGUMENT", &e),
+            },
+            "screenshot" => self.screenshot().await,
+            "report_bug" => {
+                let (name, version) = context.peer.peer_info().map_or_else(
+                    || (String::from("mcp-client"), String::new()),
+                    |i| (i.client_info.name.clone(), i.client_info.version.clone()),
+                );
+                match crate::report::build(&name, &version, &args) {
+                    Ok(v) => json_result(&v),
+                    Err((code, msg)) => error_result(&code, &msg),
                 }
             }
             // Unknown tool: a protocol error, as the MCP spec says.
@@ -540,87 +837,164 @@ mod tests {
             "scroll",
             "type_text",
             "press_key",
+            "clipboard_read",
+            "clipboard_write",
+            "clipboard_files",
+            "screenshot",
+            "report_bug",
         ] {
             assert!(names.contains(&n.to_string()), "missing tool {n}");
         }
     }
 
     #[test]
-    fn parse_validates_keys_and_buttons() {
-        assert!(parse_action("press_key", &json!({"key": "enter"})).is_ok());
-        assert!(parse_action("press_key", &json!({"key": "f1"})).is_err());
-        assert!(parse_action("click", &json!({"x": 1, "y": 2})).is_ok());
-        assert!(parse_action("click", &json!({"x": 1, "y": 2, "button": "middle"})).is_err());
-        assert!(parse_action("type_text", &json!({"text": ""})).is_err());
-        assert!(parse_action("move_mouse", &json!({"x": "1", "y": 2})).is_err());
+    fn parse_validates_window_keys_and_buttons_strictly() {
+        let scope = GrantScope::window("0x1");
+        assert!(parse_action("press_key", &json!({"key": "enter"}), &scope).is_ok());
+        assert!(parse_action("press_key", &json!({"key": "f1"}), &scope).is_err());
+        assert!(parse_action("press_key", &json!({"key": "ctrl+s"}), &scope).is_err());
+        assert!(parse_action("click", &json!({"x": 1, "y": 2}), &scope).is_ok());
+        assert!(
+            parse_action(
+                "click",
+                &json!({"x": 1, "y": 2, "button": "middle"}),
+                &scope
+            )
+            .is_err()
+        );
+        assert!(parse_action("type_text", &json!({"text": ""}), &scope).is_err());
+        assert!(parse_action("move_mouse", &json!({"x": "1", "y": 2}), &scope).is_err());
+    }
+
+    #[test]
+    fn parse_desktop_allows_middle_click_and_multiline_text() {
+        let scope = GrantScope::Desktop;
+        assert!(
+            parse_action(
+                "click",
+                &json!({"x": 1, "y": 2, "button": "middle"}),
+                &scope
+            )
+            .is_ok()
+        );
+        assert!(parse_action("type_text", &json!({"text": "one\ntwo"}), &scope).is_ok());
+    }
+
+    #[test]
+    fn clipboard_files_requires_absolute_paths() {
+        assert!(paths_arg(&json!({"paths": ["C:/tmp/a.txt"]})).is_ok());
+        assert!(paths_arg(&json!({"paths": ["tmp/a.txt"]})).is_err());
+        assert!(paths_arg(&json!({"paths": []})).is_err());
     }
 
     #[test]
     fn status_is_disabled_without_consent() {
-        let server = PilotServer::new(Shared::new(true, false));
+        let server = PilotServer::new(shared());
         let r = server.status();
         assert_ne!(r.is_error, Some(true));
         let s = r.structured_content.unwrap();
         assert_eq!(s["state"], "disabled");
+        assert_eq!(s["scope"], Value::Null);
     }
 
+    /// An isolated `Shared` on a temp session file: tests never touch the
+    /// real user consent state.
+    fn shared() -> Arc<Shared> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        Shared::with_session(
+            crate::session::SessionManager::at(dir.join("session.json")),
+            true,
+            false,
+        )
+    }
+
+    /// Arm the shared consent file (desktop, until stop) and return the
+    /// live grant.
     fn grant(shared: &Shared) -> ActiveGrant {
         let mut s = shared.session.lock().unwrap();
-        s.grant("0x1", std::time::Duration::from_secs(60), Instant::now());
+        s.grant(&GrantScope::Desktop, None, Instant::now());
         s.authorized(Instant::now()).unwrap()
     }
 
     #[test]
     fn concurrent_action_is_rejected_as_busy() {
-        let shared = Shared::new(true, false);
+        let shared = shared();
         let captured = grant(&shared);
         let _in_flight = shared.action_lock.lock().unwrap();
-        let err = run_action(&shared, captured, Action::Move(0, 0)).unwrap_err();
+        let err = run_action(&shared, &captured, Action::Move(0, 0)).unwrap_err();
         assert_eq!(err.0, "BUSY");
     }
 
     #[test]
     fn captured_grant_dies_on_revoke() {
-        let shared = Shared::new(true, false);
+        let shared = shared();
         let captured = grant(&shared);
         shared.session.lock().unwrap().revoke();
-        let err = run_action(&shared, captured, Action::Move(0, 0)).unwrap_err();
+        let err = run_action(&shared, &captured, Action::Move(0, 0)).unwrap_err();
         assert_eq!(err.0, "NOT_AUTHORIZED");
     }
 
     #[test]
-    fn stop_and_regrant_same_window_cannot_revive_a_captured_grant() {
-        let shared = Shared::new(true, false);
+    fn stop_and_regrant_cannot_revive_a_captured_grant() {
+        let shared = shared();
         let captured = grant(&shared);
         {
             let mut s = shared.session.lock().unwrap();
             s.revoke();
-            s.grant("0x1", std::time::Duration::from_secs(300), Instant::now());
+            s.grant(&GrantScope::Desktop, None, Instant::now());
         }
-        let err = run_action(&shared, captured, Action::Move(0, 0)).unwrap_err();
+        let err = run_action(&shared, &captured, Action::Move(0, 0)).unwrap_err();
         assert_eq!(err.0, "NOT_AUTHORIZED");
     }
 
     #[test]
-    fn perform_fails_fast_when_disabled() {
+    fn desktop_data_requires_desktop_grant() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
-            let server = PilotServer::new(Shared::new(true, false));
-            let r = server.perform(Action::Move(0, 0)).await;
+            let server = PilotServer::new(shared());
+            let r = server.clipboard_read().await;
             assert_eq!(r.is_error, Some(true));
         });
     }
 
     #[test]
+    fn revoked_during_read_discards_result() {
+        let shared = shared();
+        let captured = grant(&shared);
+        let result = run_desktop_data(&shared, &captured, true, |_| {
+            shared.session.lock().unwrap().revoke();
+            Ok("sample")
+        });
+        assert_eq!(result.unwrap_err().0, "NOT_AUTHORIZED");
+    }
+
+    #[test]
+    fn stale_desktop_data_grant_is_dropped() {
+        let shared = shared();
+        let captured = grant(&shared);
+        shared.session.lock().unwrap().revoke();
+        let err = run_desktop_data(&shared, &captured, true, |_| Ok(())).unwrap_err();
+        assert_eq!(err.0, "NOT_AUTHORIZED");
+    }
+
+    #[test]
+    fn armed_status_reports_the_desktop() {
+        let shared = shared();
+        grant(&shared);
+        let server = PilotServer::new(Arc::clone(&shared));
+        let s = server.status().structured_content.unwrap();
+        assert_eq!(s["state"], "active");
+        assert_eq!(s["scope"], "desktop");
+        assert_eq!(s["remaining_seconds"], Value::Null);
+    }
+
+    #[test]
     fn stop_revokes_and_reports_disabled() {
-        let shared = Shared::new(true, false);
-        {
-            let mut s = shared.session.lock().unwrap();
-            s.grant("0x1", std::time::Duration::from_secs(60), Instant::now());
-        }
+        let shared = shared();
+        grant(&shared);
         let server = PilotServer::new(Arc::clone(&shared));
         let r = server.stop();
         assert_eq!(r.structured_content.unwrap()["state"], "disabled");

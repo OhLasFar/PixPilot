@@ -86,7 +86,8 @@ try {
     $r = Read-Reply 2
     Assert ($null -ne $r.result -and $null -ne $r.result.tools) 'tools/list returned no tools'
     $names = @($r.result.tools | ForEach-Object { $_.name })
-    foreach ($want in 'status', 'stop', 'move_mouse', 'click', 'drag', 'scroll', 'type_text', 'press_key') {
+    foreach ($want in 'status', 'stop', 'move_mouse', 'click', 'drag', 'scroll', 'type_text', 'press_key',
+        'clipboard_read', 'clipboard_write', 'clipboard_files', 'screenshot') {
         Assert ($names -contains $want) "tools/list missing tool '$want' (got: $($names -join ', '))"
     }
     Write-Host "PASS tools/list ($($names.Count) tools: $($names -join ', '))"
@@ -96,6 +97,7 @@ try {
     $r = Read-Reply 3
     Assert ($null -eq $r.error) "status returned a protocol error: $($r.error | ConvertTo-Json -Compress)"
     Assert ($r.result.isError -ne $true) 'status answered isError=true'
+    Assert ($r.result.structuredContent.state -eq 'disabled') 'fresh server must start disabled'
     Write-Host 'PASS tools/call status'
 
     $step = 'tools/call click denied'
@@ -104,6 +106,24 @@ try {
     Assert ($null -eq $r.error) "click returned a protocol error: $($r.error | ConvertTo-Json -Compress)"
     Assert ($r.result.isError -eq $true) 'click was NOT denied: a disabled server must answer isError=true'
     Write-Host 'PASS tools/call click denied (isError=true)'
+
+    $probes = [ordered]@{
+        press_key = @{ key = 'ctrl+a' }
+        clipboard_read = @{}
+        clipboard_write = @{ text = 'PixPilot smoke test' }
+        clipboard_files = @{ paths = @($Exe) }
+        screenshot = @{}
+    }
+    $id = 4
+    foreach ($tool in $probes.Keys) {
+        $step = "denied $tool"
+        $id++
+        Send-Rpc @{ jsonrpc = '2.0'; id = $id; method = 'tools/call'; params = @{ name = $tool; arguments = $probes[$tool] } }
+        $r = Read-Reply $id
+        Assert ($null -eq $r.error -and $r.result.isError -eq $true) "$tool was not refused"
+        Assert ($null -eq $r.result.structuredContent -and $r.result.content[0].type -eq 'text') "$tool returned unexpected data"
+        Write-Host "PASS $step"
+    }
 
     $step = 'disconnect'
     $proc.StandardInput.Close()

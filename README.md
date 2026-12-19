@@ -3,31 +3,39 @@
 An optional, standalone companion to [PixTray](https://github.com/OhLasFar/pixtray)
 for explicitly user-authorized agent mouse and keyboard control on Windows.
 PixTray gives agents eyes only: it never clicks and never types. PixPilot is
-the separate, opt-in project that adds hands, strictly behind local,
-time-boxed, per-window user consent.
+the separate, opt-in project that adds hands, strictly behind a single local
+toggle covering the whole desktop, always until the user stops it.
 
 Windows x64 with the Microsoft Edge WebView2 Runtime. Interface in English
 and French. [Download the latest Windows release](https://github.com/OhLasFar/PixPilot/releases/latest).
 
 ## Consent model
 
-PixPilot never grants control on its own. A session exists only when every
-one of these holds at once:
+PixPilot never grants control on its own. Agent control exists only when
+both of these hold at once:
 
-- an agent client is connected over MCP,
-- the local user picked one target window and a time budget
-  (1, 5 or 15 minutes) in the control-center window,
-- the user read the risk summary and ticked the explicit consent box,
-- the emergency stop hotkey **Ctrl+Alt+F10** is registered (granting stays
-  locked without it).
+- the local user armed **Agent control** (the tray toggle or the control
+  window switch). Consent is always the whole desktop on every monitor,
+  **until stopped**: there is no timer and no per-window scope,
+- the emergency stop hotkey **Ctrl+Alt+F10** is held by some PixPilot
+  process (the switch stays locked without it).
 
-The session ends on expiry, **Stop now**, Ctrl+Alt+F10 or closing PixPilot.
-While another window has focus, input is blocked. Bringing the target back
-to the foreground can allow input again until the session ends.
+The armed state lives in `%LOCALAPPDATA%\PixPilot\session.json` so the
+resident tray instance and every `PixPilot.exe mcp` child see the same
+truth. A client disconnect never revokes it; **Stop** (tray, control
+window, the pink banner, the `stop` tool), **Ctrl+Alt+F10**, or quitting
+PixPilot ends it.
 
-Only authorize a window you trust. Actions in that window can have effects
-outside it. For example, an agent could run commands in a terminal or send
-messages from a chat app. Stopping the session does not undo those actions.
+While armed, three things are always on screen: the pink top banner
+(click = stop, right-click = move to the other corner), the tray icon in
+its hot state, and a click-through pink ring that tracks the pointer so
+you can see the "agent hand" wherever it works.
+
+The agent can view **every monitor**, read and overwrite the clipboard,
+copy and paste files, move and click the mouse, drag, scroll, type text
+and press chords anywhere. Only enable it when you trust the connected
+agent: actions can have lasting effects that stopping does not undo.
+PixPilot never elevates, never bypasses UAC.
 
 ## Build
 
@@ -35,8 +43,8 @@ messages from a chat app. Stopping the session does not undo those actions.
 cargo build --release
 ```
 
-`target\release\PixPilot.exe` is the whole app: the WebView2 control center
-and the MCP server live in the same process.
+`target\release\PixPilot.exe` is the whole app: the tray shell, the
+WebView2 control center and the MCP server live in the same binary.
 
 Quick checks:
 
@@ -47,21 +55,14 @@ cargo test --locked
 pwsh scripts/mcp_smoke.ps1   # after cargo build --release
 ```
 
-For an opt-in interactive check, leave the mouse and keyboard idle on a
-test desktop. The following command opens PixPilot and a temporary sample
-window, selects that sample through the consent UI, exercises all eight
-tools and checks that input is denied after stopping.
-
-```powershell
-powershell.exe -NoProfile -File scripts/window_smoke.ps1 -Exe "$PWD\target\release\PixPilot.exe"
-```
-
 ## Usage
 
 1. Launch `PixPilot.exe` (double-click, or the Start menu entry after
-   installing). The control center opens.
-2. Copy the shown MCP server entry into your client's config. It uses the
-   real exe path:
+   installing). A tray icon appears; nothing else opens. Right-click it
+   for the menu: **Agent control** (the toggle), **Open PixPilot**,
+   **Quit PixPilot**. Double-click opens the control window.
+2. In the control window, copy the shown MCP server entry into your
+   client's config. It uses the real exe path:
 
    ```json
    {
@@ -74,42 +75,52 @@ powershell.exe -NoProfile -File scripts/window_smoke.ps1 -Exe "$PWD\target\relea
    }
    ```
 
-   `PixPilot.exe mcp` serves MCP over stdio; `mcp --headless` runs the
-   server without opening the window (used by the smoke test).
-3. Close the setup window and restart the client. It opens a new
-   PixPilot window. Once connected, the control center unlocks the
-   session card.
-4. Pick the target window, pick the time limit, press **Grant control**,
-   read the summary, tick the consent box, confirm.
-5. Watch the countdown. Stop any time with the **Stop now** button or
-   **Ctrl+Alt+F10** from anywhere.
+   `PixPilot.exe mcp` serves MCP over stdio with the banner / cursor /
+   hotkey sidecar, and never opens the control window itself;
+   `mcp --headless` runs the server with no UI at all (used by CI).
+3. Flip **Agent control** on (tray menu or control window). The armed
+   state is shared: an agent can connect or reconnect any time and sees
+   the same consent.
+4. Stop any time: the banner click, the tray toggle, the control-window
+   switch, the `stop` tool, or **Ctrl+Alt+F10** from anywhere.
 
 ## MCP tools (stdio)
 
 | Tool | Parameters | Notes |
 | --- | --- | --- |
 | `status` | none | consent/session state; never needs a grant |
-| `stop` | none | ends the active session immediately |
-| `move_mouse` | `x`, `y` | move inside the client area |
-| `click` | `x`, `y`, `button` | `button` optional: `left` (default), `right`, `double` |
-| `drag` | `x1`, `y1`, `x2`, `y2` | press at start, drag, release at end |
-| `scroll` | `x`, `y`, `steps` | 1 to 120 wheel steps, negative for down |
-| `type_text` | `text` | Unicode text, 512 UTF-16 code units max |
-| `press_key` | `key` | a single named key; no arbitrary combos |
+| `stop` | none | ends the armed state immediately |
+| `move_mouse` | `x`, `y` | move the pointer |
+| `click` | `x`, `y`, `button` | `button` optional: `left` (default), `right`, `double`, `middle` |
+| `drag` | `x1`, `y1`, `x2`, `y2` | press at start, drag, release at end; may cross apps and monitors |
+| `scroll` | `x`, `y`, `steps` | wheel steps, negative for down |
+| `type_text` | `text` | Unicode text; newlines and Tab become real key presses |
+| `press_key` | `key` | letters, digits, function keys and chords like `ctrl+shift+s`, `alt+tab`, `win+e` |
+| `clipboard_read` | none | clipboard text |
+| `clipboard_write` | `text` | overwrite clipboard text |
+| `clipboard_files` | `paths` | put existing local files on the clipboard for Ctrl+V |
+| `screenshot` | none | PNG of the whole virtual screen, unmasked |
+| `report_bug` | `title`, `what_happened`, `agent`, `model` (+optional `tool`, `error`) | prepares a GitHub issue for the maintainers; PixPilot sends nothing, the agent shows it and files it only with the user's OK |
 
-Coordinates are physical pixels relative to the target window's client
-area, not the screen and not logical DPI units. While no session is
-active, every input tool answers `isError` with a denial reason.
+Coordinates are physical pixels in virtual-screen space covering every
+monitor; the origin can be negative and points in the gaps between
+monitor rectangles are refused.
+
+`status` answers `{"state":"disabled","scope":null}` or
+`{"state":"active","scope":"desktop","remaining_seconds":null,"desktop":{x,y,width,height,monitors}}`
+(one rectangle per monitor). `remaining_seconds` is always `null`: the
+grant lasts until stopped. While no session is active, every input and
+data tool answers `isError` with a denial reason.
 
 ## Limitations
 
-- One foreground target window per session; no global desktop control.
-- `press_key` sends single named keys only: no arbitrary shortcut chords,
-  so an agent cannot emit Ctrl+Alt+F10, Alt+F4 or Win combos.
-- `type_text` rejects control characters. Use `press_key` for Enter or Tab.
-- No MCP tools for clipboard access, file drops or screenshots.
+- One consent shape only: the whole desktop, until stopped. No timer, no
+  per-window scope.
+- No OS elevation and no UAC bypass: elevated applications stay out of
+  reach, and `ctrl+alt+f10` is refused as a key chord so the emergency
+  stop stays yours.
 - MCP uses local stdio only.
-- Consent is never saved. WebView2 uses a local profile for the interface.
+- WebView2 uses a local profile for the interface.
 - Builds are not code-signed yet; compare downloads with
   `SHA256SUMS.txt` from the release.
 
@@ -126,8 +137,8 @@ touches your data folder.
 
 ## Scope
 
-PixPilot is deliberately narrow: an MCP stdio server plus a local consent
-UI, one process, no services, no scheduled tasks, no updater, no
+PixPilot is deliberately narrow: a tray-resident consent shell plus an
+MCP stdio server, no services, no scheduled tasks, no updater, no
 telemetry. Optional installation from PixTray is planned separately.
 Screen access and input control have independent permissions.
 

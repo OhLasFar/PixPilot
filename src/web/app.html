@@ -5,20 +5,24 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:">
 <title>PixPilot</title>
 <!--
-  PixPilot control center (v0.1.0): a compact WebView2 window that sets up
-  the MCP client and grants explicit, timed, per-window consent. Same
-  ZoneLock / Dispattern V2 visual system as PixTray (electric pink dp
-  tokens, Figtree / Syne / JetBrains Mono). Laid out for 920x680, usable
-  down to 680x520. No network: everything is inline.
+  PixPilot control center (v0.2.0): a compact WebView2 window opened on
+  demand from the tray icon. One control only: the agent-control toggle.
+  Consent is always the whole desktop, on every monitor, until the user
+  stops it (this page, the tray, the banner or Ctrl+Alt+F10). No timer,
+  no per-window scope. Same ZoneLock / Dispattern V2 visual system as
+  PixTray (electric pink dp tokens, Figtree / Syne / JetBrains Mono).
+  Laid out for 920x680, usable down to 680x520. No network.
 
   Bridge (window.chrome.webview), same process as the MCP host:
-    page -> host : {type:'state'}            every 1 s while open
-                   {type:'windows'}          on demand (picker refresh)
-                   {type:'grant',id,seconds} only from the consent dialog
-                   {type:'stop'}             the big stop button
-                   {type:'theme',light}      system theme change
-    host -> page : {type:'state',connected,active,remaining,window,hotkey,exe}
-                   {type:'windows',windows:[{id,title,app,width,height}]}
+    page -> host : {type:'state'}                 every 1 s while open
+                   {type:'grant'}                 arm desktop control
+                   {type:'stop'}                  stop control now
+                   {type:'language',language}     remember display language
+                   {type:'theme',light}           system theme change
+    host -> page : {type:'state',connected,active,scope,desktop,hotkey,exe}
+                   active: the shared session.json grant is armed;
+                   scope is 'desktop' when active; desktop carries the
+                   virtual-screen bounds {x,y,width,height,monitors}
                    {type:'error',message}
 -->
 <style>
@@ -93,11 +97,6 @@ main::-webkit-scrollbar-thumb{background:var(--dp-muted-bg);border-radius:10px;b
 .dot{width:6px;height:6px;border-radius:50%;background:currentColor}
 .dot.live{animation:pulse 1.6s ease-in-out infinite}
 @keyframes pulse{50%{opacity:.35}}
-.in{height:var(--ctl);padding:0 12px;border-radius:var(--r-md);background:var(--dp-card);border:1px solid var(--dp-input);min-width:0;font-size:14px;width:100%;color:var(--dp-fg)}
-.in:hover{border-color:rgb(var(--ink) / .18)}
-.in:focus{border-color:color-mix(in srgb,var(--dp-primary) 50%,transparent);box-shadow:0 0 0 3px var(--dp-accent)}
-select.in{cursor:pointer;appearance:auto}
-.lbl{font:500 10.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--dp-muted)}
 .btn{height:var(--ctl);padding:0 16px;border-radius:var(--r-md);display:inline-flex;align-items:center;justify-content:center;gap:8px;font-weight:600;font-size:14px;white-space:nowrap}
 .btn.primary{background:var(--dp-primary);color:var(--dp-primary-fg);box-shadow:var(--glow)}
 .btn.primary:hover{filter:brightness(1.08)}
@@ -110,24 +109,27 @@ select.in{cursor:pointer;appearance:auto}
 .btn.sm{height:34px;padding:0 12px;font-size:13px}
 .btn.big{height:52px;font-size:15px}
 .btn:disabled{opacity:.45;cursor:default}
-.choice{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-.opt{display:flex;flex-direction:column;align-items:center;gap:3px;padding:12px 8px;border-radius:var(--r-md);box-shadow:var(--ring);background:rgb(var(--ink) / .015);text-align:center}
-.opt:hover{box-shadow:var(--ring-hi)}
-.opt b{font-size:14px;font-family:var(--mono)}
-.opt small{color:var(--dp-muted);font-size:12px}
-.opt[aria-pressed=true]{box-shadow:0 0 0 1.5px var(--dp-primary);background:var(--dp-accent)}
 .code{font:12px/1.55 var(--mono);background:var(--dp-void);box-shadow:var(--ring);border-radius:var(--r-md);padding:10px 12px;white-space:pre-wrap;word-break:break-all;-webkit-user-select:text;user-select:text}
 .note{font-size:12.5px;color:var(--dp-muted);line-height:1.5}
 .note b{color:var(--dp-fg)}
-.row2{display:flex;gap:10px;align-items:flex-end}
-.row2 .fld{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
 
-/* ---------- active session ---------- */
-.live{border-radius:var(--r-md);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dp-warn) 45%,transparent);background:color-mix(in srgb,var(--dp-warn) 7%,transparent);padding:14px;display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}
-.count{font:700 44px/1 var(--mono);letter-spacing:.02em;color:var(--dp-warn);font-variant-numeric:tabular-nums}
-.live .tgt{font-size:13.5px;font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.live .tgt small{display:block;color:var(--dp-muted);font:11.5px var(--mono);margin-top:2px;overflow:hidden;text-overflow:ellipsis}
-.stop{width:100%}
+/* ---------- the big toggle ---------- */
+.power{display:flex;align-items:center;gap:16px;padding:6px 2px}
+.power .sw{width:64px;height:36px;border-radius:999px;background:var(--dp-muted-bg);box-shadow:var(--ring);position:relative;flex:none;transition:background .2s}
+.power .sw::after{content:"";position:absolute;top:4px;left:4px;width:28px;height:28px;border-radius:50%;background:var(--dp-fg);transition:transform .2s}
+.power[aria-checked=true] .sw{background:var(--dp-primary)}
+.power[aria-checked=true] .sw::after{transform:translateX(28px);background:var(--dp-primary-fg)}
+.power .pt{flex:1;min-width:0}
+.power .pt b{display:block;font:700 17px/1.2 var(--display)}
+.power .pt small{display:block;color:var(--dp-muted);font-size:12.5px;margin-top:3px;line-height:1.5}
+.power[aria-checked=true] .pt b{color:var(--dp-primary)}
+
+/* ---------- active strip ---------- */
+.live{border-radius:var(--r-md);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dp-warn) 45%,transparent);background:color-mix(in srgb,var(--dp-warn) 7%,transparent);padding:12px 14px;display:flex;align-items:center;gap:12px}
+.live .lt{flex:1;min-width:0;font-size:13px;line-height:1.45}
+.live .lt b{color:var(--dp-warn);font-weight:700}
+.live .lt small{display:block;color:var(--dp-muted);font:11.5px var(--mono);margin-top:2px}
+.stop{flex:none}
 
 /* ---------- safety list ---------- */
 .safe{display:flex;flex-direction:column;gap:10px}
@@ -136,31 +138,18 @@ select.in{cursor:pointer;appearance:auto}
 .safe .it .hot{color:var(--dp-warn)}
 .safe .it b{font-weight:600}
 
-/* ---------- dialog / toast ---------- */
-.scrim{position:fixed;inset:0;z-index:40;display:grid;place-items:center;background:var(--scrim);padding:20px}
-.dlg{width:min(480px,100%);border-radius:var(--r-xl);background:var(--dp-elevated);box-shadow:var(--ring-hi),0 24px 64px rgb(0 0 0 / .55);padding:20px 20px 16px;max-height:100%;overflow-y:auto}
-.dlg h2{font:700 17px/1.3 var(--display)}
-.dlg p{color:var(--dp-muted);font-size:13.5px;margin-top:10px;line-height:1.55}
-.dlg p b,.dlg li b{color:var(--dp-fg);font-weight:600}
-.dlg ul{margin:10px 0 0 18px;color:var(--dp-muted);font-size:13px;line-height:1.65}
-.dlg .scope{border-radius:var(--r-md);background:var(--dp-accent);padding:10px 12px;margin-top:12px;font-size:13px}
-.dlg .scope b{font-weight:600}
-.dlg .scope small{display:block;color:var(--dp-muted);font:11.5px var(--mono);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.chk{display:flex;gap:10px;align-items:flex-start;margin-top:14px;padding:12px;border-radius:var(--r-md);box-shadow:var(--ring);cursor:pointer}
-.chk input{width:18px;height:18px;margin-top:1px;accent-color:var(--dp-primary);flex:none;cursor:pointer}
-.chk span{font-size:13px;line-height:1.45}
-.dlg .row-b{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+/* ---------- toast ---------- */
 .toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:50;pointer-events:none}
 .toast{display:flex;align-items:center;gap:10px;min-width:220px;max-width:420px;padding:11px 14px;border-radius:var(--r-lg);background:var(--dp-elevated);box-shadow:var(--ring),0 12px 32px rgb(0 0 0 / .45);font-size:13px}
 .toast .dot{flex:none;width:8px;height:8px}
 .toast.ok .dot{background:var(--dp-ok)}
 .toast.bad .dot{background:var(--dp-danger)}
 [data-theme=light] .btn.primary{box-shadow:0 6px 18px rgb(var(--dp-glow) / .22)}
-[data-theme=light] :is(.dlg,.toast){box-shadow:var(--ring-hi),0 14px 40px rgb(40 20 50 / .16)}
+[data-theme=light] :is(.toast){box-shadow:var(--ring-hi),0 14px 40px rgb(40 20 50 / .16)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
-@media (forced-colors:active){.opt,.btn,.in,.card,.langs{border:1px solid CanvasText}.opt[aria-pressed=true],.langs button[aria-pressed=true]{outline:3px solid Highlight}}
-@media (max-width:560px){.choice{grid-template-columns:1fr}.brand .tag{display:none}}
+@media (forced-colors:active){.power .sw,.btn,.card,.langs{border:1px solid CanvasText}.power[aria-checked=true] .sw,.langs button[aria-pressed=true]{outline:3px solid Highlight}}
+@media (max-width:560px){.brand .tag{display:none}}
 </style>
 </head>
 <body>
@@ -169,7 +158,7 @@ select.in{cursor:pointer;appearance:auto}
     <div class="brand">
       <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 9V2.5H9M15 2.5h6.5V9M21.5 15v6.5H15M9 21.5H2.5V15" fill="none" stroke="#ff2d95" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.2 8.2l7.4 3.8-3.2 1.3-1.5 3.1z" fill="#ff2d95"/></svg>
       <b>PixPilot</b>
-      <span class="tag" id="ver">v0.1.0</span>
+      <span class="tag" id="ver">v0.2.0</span>
     </div>
     <div class="sp"></div>
     <span class="b b-muted" id="conn-badge" role="status"><span class="dot"></span><span id="conn-txt"></span></span>
@@ -190,7 +179,6 @@ select.in{cursor:pointer;appearance:auto}
 const wv = window.chrome && window.chrome.webview;
 const send = m => wv && wv.postMessage(m);
 const $ = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -202,16 +190,14 @@ const IC = {
   plug: '<path d="M9 7V3M15 7V3M7 7h10v4a5 5 0 0 1-10 0z"/><path d="M12 16v5"/>',
   bot: '<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13h.01M15 13h.01M9 17h6"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
-  refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 4v5h-5"/>',
   shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>',
   zap: '<path d="M13 2L4 14h6l-1 8 9-12h-6z"/>',
-  win: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M6.5 6.5h.01M9.5 6.5h.01"/>',
-  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   alert: '<path d="M12 3l10 18H2z"/><path d="M12 10v4M12 17.5h.01"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none"/>',
   check: '<path d="M5 12l5 5 9-10"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+  mon: '<rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M9 21h6M12 17v4"/>',
 };
 function I(name) { const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('class', 'i'); s.setAttribute('aria-hidden', 'true'); s.innerHTML = IC[name]; return s; }
 
@@ -219,369 +205,242 @@ function I(name) { const s = document.createElementNS('http://www.w3.org/2000/sv
 const STR = {
 en: {
   'doc.title': 'PixPilot',
-  'conn.off': 'Disconnected', 'conn.on': 'Connected', 'conn.live': 'Session active',
+  'conn.off': 'No MCP client', 'conn.on': 'Agent connected',
   'foot': 'Emergency stop, works anywhere:',
-  'setup.h': '1. Connect your agent',
+  'power.h': 'Agent control',
+  'power.p': 'While enabled, agents connected through MCP can see the screen and drive mouse, keyboard and clipboard on every monitor. A pink banner and the agent cursor ring stay visible; Ctrl+Alt+F10 stops instantly.',
+  'power.on': 'Agent control is ON',
+  'power.off': 'Agent control is off',
+  'power.on.d': 'Agents can see and drive the whole desktop until you stop them.',
+  'power.off.d': 'Nothing is authorized. Flip the switch to arm it.',
+  'live.b': 'Desktop control is armed',
+  'live.p': 'The pink banner shows on top; the ring tracks the pointer. Stopping is one click, one key press or the tray toggle away.',
+  'live.stop': 'Stop now',
+  'power.nohotkey': 'The emergency stop Ctrl+Alt+F10 could not be registered, so the switch stays locked.',
+  'setup.h': 'Connect your agent',
   'setup.p': 'Paste this MCP server entry into your client\'s config, then restart the client. The path is the real PixPilot.exe on this PC.',
   'setup.copy': 'Copy config', 'setup.copied': 'Copied',
-  'setup.note': 'PixPilot speaks MCP on stdio only. No network, no account, nothing starts by itself.',
-  'grant.h': 'Authorize a session',
-  'grant.p': 'Pick one window and a time budget. The agent can move, click and type only inside that window\'s client area, only while it stays in the foreground.',
-  'grant.wait': 'After copying the configuration, close this setup window. Your MCP client will open a new PixPilot window where you can grant control.',
-  'grant.nohotkey': 'The emergency stop hotkey is not registered, so granting stays locked.',
-  'grant.target': 'Target window', 'grant.refresh': 'Refresh', 'grant.loading': 'Loading windows…',
-  'grant.none': 'No window found', 'grant.pick': 'Select a window…',
-  'grant.limit': 'Time limit',
-  'dur.60': '1 minute', 'dur.300': '5 minutes', 'dur.900': '15 minutes',
-  'grant.go': 'Grant control…',
-  'live.h': 'Session active', 'live.left': 'remaining',
-  'live.stop': 'Stop now', 'live.auto': 'The session also ends on its own when the countdown reaches zero.',
-  'safe.h': 'Safety',
-  'safe.1': 'ends any session instantly, wherever you are.',
-  'safe.2': 'The agent only acts while the target window is in the foreground. Raise another window and it cannot reach it.',
-  'safe.3': 'Stop and expiry always revoke everything. PixPilot never grants on its own.',
-  'dlg.h': 'Grant control?',
-  'dlg.for': 'For the next', 'dlg.lead': 'the connected agent may:',
-  'dlg.i1': 'move the mouse inside the client area',
-  'dlg.i2': 'click, double-click, drag and scroll',
-  'dlg.i3': 'type text and press single keys',
-  'dlg.cant': 'Choose a trusted window. Actions there can send messages, change files or run commands. Stopping the session cannot undo those actions.',
-  'dlg.chk': 'I understand an AI agent will control this window.',
-  'dlg.cancel': 'Cancel', 'dlg.ok': 'Grant control',
-  'sr.granted': 'Session granted', 'sr.stopped': 'Session ended',
-  'err.copy': 'Select and copy the configuration manually.',
-  'client.area': 'client area',
+  'setup.note': 'PixPilot speaks MCP on stdio only. No network, no account, nothing starts by itself. The consent you arm here is shared with every `PixPilot.exe mcp` child.',
+  'safe.h': 'What agents can do while enabled',
+  'safe.1': 'Move and click the mouse, drag, scroll, type text and press keys anywhere on the desktop.',
+  'safe.2': 'Read and write the clipboard, stage files for paste, take screenshots of every monitor.',
+  'safe.3': 'The pink banner and the agent cursor ring stay on screen the whole time.',
+  'safe.4': 'Ctrl+Alt+F10, clicking the banner, this switch or the tray toggle all stop control instantly.',
+  't.armed': 'Agent control enabled',
+  't.stopped': 'Agent control stopped',
+  't.err': 'Error',
 },
 fr: {
   'doc.title': 'PixPilot',
-  'conn.off': 'Déconnecté', 'conn.on': 'Connecté', 'conn.live': 'Session active',
-  'foot': 'Arrêt d’urgence, où que tu sois :',
-  'setup.h': '1. Connecte ton agent',
-  'setup.p': 'Colle cette entrée de serveur MCP dans la config de ton client, puis redémarre-le. Le chemin est le vrai PixPilot.exe de ce PC.',
+  'conn.off': 'Pas de client MCP', 'conn.on': 'Agent connecté',
+  'foot': 'Arrêt d\'urgence, actif partout :',
+  'power.h': 'Contrôle agent',
+  'power.p': 'Tant qu\'il est activé, les agents connectés via MCP peuvent voir l\'écran et piloter souris, clavier et presse-papiers sur tous les écrans. Une bannière rose et l\'anneau du curseur agent restent visibles ; Ctrl+Alt+F10 arrête instantanément.',
+  'power.on': 'Contrôle agent activé',
+  'power.off': 'Contrôle agent désactivé',
+  'power.on.d': 'Les agents voient et pilotent tout le bureau jusqu\'à l\'arrêt.',
+  'power.off.d': 'Rien n\'est autorisé. Basculez pour armer.',
+  'live.b': 'Le contrôle du bureau est armé',
+  'live.p': 'La bannière rose reste visible ; l\'anneau suit le pointeur. Un clic, une touche ou le menu de la zone de notification suffit pour arrêter.',
+  'live.stop': 'Arrêter',
+  'power.nohotkey': 'L\'arrêt d\'urgence Ctrl+Alt+F10 n\'a pas pu être enregistré : l\'interrupteur reste verrouillé.',
+  'setup.h': 'Connecter votre agent',
+  'setup.p': 'Collez cette entrée de serveur MCP dans la config de votre client puis redémarrez-le. Le chemin est le vrai PixPilot.exe de ce PC.',
   'setup.copy': 'Copier la config', 'setup.copied': 'Copié',
-  'setup.note': 'PixPilot parle MCP en stdio uniquement. Pas de réseau, pas de compte, rien ne démarre tout seul.',
-  'grant.h': 'Autorise une session',
-  'grant.p': 'Choisis une fenêtre et un budget de temps. L’agent peut bouger, cliquer et taper seulement dans la zone client de cette fenêtre, seulement tant qu’elle reste au premier plan.',
-  'grant.wait': 'Une fois la configuration copiée, ferme cette fenêtre. Ton client MCP ouvrira une nouvelle fenêtre PixPilot où tu pourras autoriser le contrôle.',
-  'grant.nohotkey': 'Le raccourci d’arrêt d’urgence n’est pas enregistré : l’autorisation reste verrouillée.',
-  'grant.target': 'Fenêtre cible', 'grant.refresh': 'Rafraîchir', 'grant.loading': 'Chargement des fenêtres…',
-  'grant.none': 'Aucune fenêtre trouvée', 'grant.pick': 'Choisis une fenêtre…',
-  'grant.limit': 'Limite de temps',
-  'dur.60': '1 minute', 'dur.300': '5 minutes', 'dur.900': '15 minutes',
-  'grant.go': 'Autoriser le contrôle…',
-  'live.h': 'Session active', 'live.left': 'restant',
-  'live.stop': 'Arrêter', 'live.auto': 'La session se termine aussi toute seule quand le compte à rebours atteint zéro.',
-  'safe.h': 'Sécurité',
-  'safe.1': 'termine toute session instantanément, où que tu sois.',
-  'safe.2': 'L’agent n’agit que tant que la fenêtre cible est au premier plan. Mets-en une autre devant et il ne peut pas l’atteindre.',
-  'safe.3': 'Stop et l’expiration révoquent toujours tout. PixPilot n’autorise jamais tout seul.',
-  'dlg.h': 'Autoriser le contrôle ?',
-  'dlg.for': 'Pendant', 'dlg.lead': 'l’agent connecté pourra :',
-  'dlg.i1': 'bouger la souris dans la zone client',
-  'dlg.i2': 'cliquer, double-cliquer, glisser et faire défiler',
-  'dlg.i3': 'taper du texte et appuyer sur des touches seules',
-  'dlg.cant': 'Choisis une fenêtre de confiance. Les actions peuvent envoyer des messages, modifier des fichiers ou exécuter des commandes. Arrêter la session ne les annule pas.',
-  'dlg.chk': 'Je comprends qu’un agent IA va contrôler cette fenêtre.',
-  'dlg.cancel': 'Annuler', 'dlg.ok': 'Autoriser',
-  'sr.granted': 'Session autorisée', 'sr.stopped': 'Session terminée',
-  'err.copy': 'Sélectionne et copie la configuration manuellement.',
-  'client.area': 'zone cliente',
+  'setup.note': 'PixPilot ne parle MCP qu\'en stdio. Pas de réseau, pas de compte, rien ne démarre seul. Le consentement armé ici est partagé avec chaque enfant `PixPilot.exe mcp`.',
+  'safe.h': 'Ce que les agents peuvent faire tant que c\'est activé',
+  'safe.1': 'Déplacer et cliquer la souris, glisser, défiler, taper du texte et presser des touches partout sur le bureau.',
+  'safe.2': 'Lire et écrire le presse-papiers, préparer des fichiers pour collage, capturer chaque écran.',
+  'safe.3': 'La bannière rose et l\'anneau du curseur agent restent affichés en permanence.',
+  'safe.4': 'Ctrl+Alt+F10, un clic sur la bannière, cet interrupteur ou le menu de la zone de notification arrêtent immédiatement.',
+  't.armed': 'Contrôle agent activé',
+  't.stopped': 'Contrôle agent arrêté',
+  't.err': 'Erreur',
 },
 };
-let lang = store.get('pp-lang') || ((navigator.language || '').toLowerCase().startsWith('fr') ? 'fr' : 'en');
-if (!STR[lang]) lang = 'en';
-const t = k => (STR[lang] && STR[lang][k]) || STR.en[k] || k;
-const dur = s => (s === 60 ? t('dur.60') : s === 900 ? t('dur.900') : t('dur.300'));
+let lang = store.get('pp-lang') === 'fr' ? 'fr' : 'en';
+const T = k => (STR[lang] && STR[lang][k]) || STR.en[k] || k;
+
+// ---------- toasts + live region ----------
+function toast(text, ok) {
+  const t = el('div', 'toast ' + (ok === false ? 'bad' : 'ok'));
+  t.append(el('span', 'dot'), el('span', null, text));
+  $('#toasts').append(t);
+  setTimeout(() => t.remove(), 5000);
+}
+function announce(text) { $('#sr-live').textContent = text; }
 
 // ---------- state ----------
-let S = { connected: false, active: false, remaining: 0, window: null, hotkey: false, exe: '' };
-let W = [];                 // last window list
-let windowsLoaded = false;  // false until the first 'windows' reply
-let selId = '';
-let seconds = Number(store.get('pp-secs')) || 300;
-if (![60, 300, 900].includes(seconds)) seconds = 300;
-let lastActive = false;     // edge detector for the sr announcer
-let grantKey = '';          // grant card only re-renders when this changes
+let ST = { connected: false, active: false, hotkey: true, exe: 'PixPilot.exe' };
+let power = null, live = null, connBadge = $('#conn-badge'), connTxt = $('#conn-txt');
+let wasActive = false;
 
-// ---------- theme ----------
-const darkMq = matchMedia('(prefers-color-scheme: dark)');
-function applyTheme() {
-  const light = !darkMq.matches;
-  if (document.documentElement.dataset.theme === (light ? 'light' : 'dark')) return;
-  document.documentElement.dataset.theme = light ? 'light' : 'dark';
-  send({ type: 'theme', light });
-}
-darkMq.addEventListener('change', applyTheme);
-
-// ---------- components ----------
-function Card(title, desc, icon, ...actions) {
-  const c = el('section', 'card'), h = el('div', 'card-h'), tt = el('div', 'tt');
-  const h3 = el('h3'); if (icon) h3.appendChild(I(icon)); h3.appendChild(el('span', '', title));
-  tt.appendChild(h3); if (desc) tt.appendChild(el('p', '', desc));
-  h.appendChild(tt);
-  if (actions.length) { const a = el('div', 'ha'); a.append(...actions); h.appendChild(a); }
-  c.append(h, el('div', 'card-b'));
-  return c;
-}
-function Btn(text, variant, onClick, icon) {
-  const b = el('button', 'btn press ' + (variant || 'outline'));
-  if (icon) b.appendChild(I(icon));
-  if (text) b.appendChild(el('span', '', text));
-  if (onClick) b.addEventListener('click', onClick);
-  return b;
-}
-function Badge(kind, text, live) { const b = el('span', 'b b-' + kind); const d = el('span', 'dot' + (live ? ' live' : '')); b.append(d, el('span', '', text)); return b; }
-function toast(message, ok = true) {
-  const t2 = el('div', 'toast ' + (ok ? 'ok' : 'bad')); t2.append(el('span', 'dot'), el('span', '', message));
-  $('#toasts').appendChild(t2); setTimeout(() => t2.remove(), ok ? 2600 : 5200);
-}
-const fmt = n => { n = Math.max(0, Math.floor(n)); return Math.floor(n / 60) + ':' + String(n % 60).padStart(2, '0'); };
-const winName = w2 => (w2.app || '?') + (w2.title ? ' : ' + w2.title : '');
-const winSub = w2 => (w2.width && w2.height ? w2.width + ' x ' + w2.height + ' px, ' : '') + t('client.area');
-
-// ---------- MCP config block ----------
-function mcpConfig() {
-  return JSON.stringify({ mcpServers: { pixpilot: { command: S.exe || 'C:\\path\\to\\PixPilot.exe', args: ['mcp'] } } }, null, 2);
-}
-let copyTimer = 0;
-function copyConfig(btn) {
-  const done = ok => {
-    btn.textContent = '';
-    btn.append(ok ? I('check') : I('copy'), el('span', '', ok ? t('setup.copied') : t('setup.copy')));
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => { btn.textContent = ''; btn.append(I('copy'), el('span', '', t('setup.copy'))); }, 2000);
-  };
-  const txt = mcpConfig();
-  const fallback = () => {
-    const range = document.createRange();
-    range.selectNodeContents(codeEl);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    try {
-      if (document.execCommand('copy')) { selection.removeAllRanges(); done(true); return; }
-    } catch {}
-    toast(t('err.copy'), false);
-  };
-  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => done(true), fallback);
-  else fallback();
-}
-
-// ---------- window picker ----------
-let sel = null; // the <select>, kept across renders
-function buildPicker() {
-  sel = el('select', 'in');
-  sel.setAttribute('aria-label', t('grant.target'));
-  sel.addEventListener('change', () => {
-    selId = sel.value;
-    grantBtn.disabled = !S.hotkey || !winById(selId);
-  });
-  fillPicker();
-  return sel;
-}
-function fillPicker() {
-  if (!sel) return;
-  const cur = selId;
-  sel.textContent = '';
-  const ph = el('option', '', W.length ? t('grant.pick') : windowsLoaded ? t('grant.none') : t('grant.loading'));
-  ph.value = ''; sel.appendChild(ph);
-  for (const w2 of W) {
-    const o = el('option', '', winName(w2) + '  (' + w2.width + 'x' + w2.height + ')');
-    o.value = String(w2.id); sel.appendChild(o);
-  }
-  if (W.some(w2 => String(w2.id) === cur)) sel.value = cur;
-  else { selId = ''; sel.value = ''; }
-}
-const winById = id => W.find(w2 => String(w2.id) === String(id));
-
-// ---------- consent dialog ----------
-function Consent(w2, secs) {
-  const scrim = el('div', 'scrim'), d = el('div', 'dlg'), back = document.activeElement;
-  const h = el('h2', '', t('dlg.h')); h.id = 'dlg-t';
-  d.setAttribute('role', 'alertdialog'); d.setAttribute('aria-modal', 'true'); d.setAttribute('aria-labelledby', h.id);
-  d.appendChild(h);
-
-  const p = el('p'); p.append(el('b', '', t('dlg.for') + ' ' + dur(secs) + ', '), document.createTextNode(t('dlg.lead')));
-  const ul = el('ul');
-  for (const k of ['dlg.i1', 'dlg.i2', 'dlg.i3']) ul.appendChild(el('li', '', t(k)));
-  const scope = el('div', 'scope'); scope.append(el('b', '', winName(w2)), el('small', '', winSub(w2)));
-  d.append(p, ul, el('p', '', t('dlg.cant')), scope);
-
-  const chkL = el('label', 'chk'), chk = el('input'); chk.type = 'checkbox';
-  chkL.append(chk, el('span', '', t('dlg.chk')));
-  d.appendChild(chkL);
-
-  const rb = el('div', 'row-b');
-  const close = () => { scrim.remove(); document.removeEventListener('keydown', onKey, true); if (back && back.isConnected) back.focus(); };
-  const cancel = Btn(t('dlg.cancel'), 'ghost', close);
-  const ok = Btn(t('dlg.ok'), 'primary', () => { close(); send({ type: 'grant', id: String(w2.id), seconds: secs }); });
-  ok.disabled = true;
-  chk.addEventListener('change', () => { ok.disabled = !chk.checked; });
-  rb.append(cancel, ok); d.appendChild(rb); scrim.appendChild(d);
-  scrim.addEventListener('mousedown', e => { if (e.target === scrim) close(); });
-  const onKey = e => {
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
-    else if (e.key === 'Tab') {
-      const f = $$('button,input', d).filter(x => !x.disabled);
-      if (!f.length) return;
-      const first = f[0], last = f[f.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-    }
-  };
-  document.addEventListener('keydown', onKey, true);
-  document.body.appendChild(scrim);
-  // Cancel has the focus: a stray Enter never grants anything.
-  cancel.focus();
-}
-
-// ---------- render ----------
-const wrap = $('#wrap');
-const grantBody = el('div'), safeBody = el('div');
-const copyBtn = Btn(t('setup.copy'), 'outline sm', function () { copyConfig(this); }, 'copy');
-const codeEl = el('div', 'code');
-const pickerWrap = el('div');
-let grantBtn = null, durOpts = [];
-
-function renderSetup() {
-  codeEl.textContent = mcpConfig();
-}
-function renderGrant() {
-  grantBody.textContent = '';
-  grantBtn = null; durOpts = [];
-  if (S.active) {
-    const w2 = S.window || {};
-    const live = el('div', 'live');
-    live.append(el('div', 'count', fmt(S.remaining)),
-      el('div', 'lbl', t('live.left')),
-      (() => { const g = el('div', 'tgt'); g.append(el('span', '', winName(w2)), el('small', '', winSub(w2))); return g; })());
-    const stop = Btn(t('live.stop'), 'solid-danger big stop', () => send({ type: 'stop' }), 'stop');
-    live.append(stop, el('p', 'note', t('live.auto')));
-    grantBody.appendChild(live);
-    return;
-  }
-  if (!S.connected) { grantBody.appendChild(el('p', 'note', t('grant.wait'))); return; }
-
-  const row = el('div', 'row2');
-  const fld = el('div', 'fld'); fld.append(el('span', 'lbl', t('grant.target')), pickerWrap);
-  pickerWrap.textContent = ''; pickerWrap.appendChild(buildPicker());
-  row.append(fld, Btn(t('grant.refresh'), 'outline', () => { fillPicker(); send({ type: 'windows' }); }, 'refresh'));
-  grantBody.appendChild(row);
-
-  grantBody.appendChild(el('span', 'lbl', t('grant.limit')));
-  const ch = el('div', 'choice');
-  for (const s of [60, 300, 900]) {
-    const o = el('button', 'opt'); o.setAttribute('aria-pressed', String(seconds === s));
-    o.append(el('b', '', fmt(s)), el('small', '', dur(s)));
-    o.addEventListener('click', () => { seconds = s; store.set('pp-secs', s); for (const x of durOpts) x.setAttribute('aria-pressed', 'false'); o.setAttribute('aria-pressed', 'true'); });
-    durOpts.push(o); ch.appendChild(o);
-  }
-  grantBody.appendChild(ch);
-
-  const target = selId && winById(selId);
-  grantBtn = Btn(t('grant.go'), 'primary big', () => { const w2 = winById(selId); if (w2) Consent(w2, seconds); }, 'zap');
-  grantBtn.disabled = !S.hotkey || !target;
-  grantBody.appendChild(grantBtn);
-  if (!S.hotkey) grantBody.appendChild(el('p', 'note', t('grant.nohotkey')));
-}
-function renderSafe() {
-  safeBody.textContent = '';
-  const list = el('div', 'safe');
-  const i1 = el('div', 'it');
-  const ic = I('zap'); ic.classList.add('hot');
-  const s1 = el('span'); s1.append(el('kbd', '', 'Ctrl+Alt+F10'), document.createTextNode(' ' + t('safe.1')));
-  i1.append(ic, s1);
-  const i2 = el('div', 'it'); i2.append(I('eye'), el('span', '', t('safe.2')));
-  const i3 = el('div', 'it'); i3.append(I('shield'), el('span', '', t('safe.3')));
-  list.append(i1, i2, i3);
-  safeBody.appendChild(list);
-}
-
-let built = false;
 function build() {
-  wrap.textContent = '';
-  copyBtn.querySelector('span').textContent = t('setup.copy');
-  renderSafe();
-  wrap.append(
-    Card(t('setup.h'), t('setup.p'), 'plug', copyBtn),
-    Card(t('grant.h'), t('grant.p'), 'bot'),
-    Card(t('safe.h'), '', 'shield'),
-  );
-  const bodies = $$('.card-b', wrap);
-  bodies[0].append(codeEl, el('p', 'note', t('setup.note')));
-  bodies[1].appendChild(grantBody);
-  bodies[2].appendChild(safeBody);
-  $('#foot-txt').textContent = t('foot');
-  document.title = t('doc.title');
   document.documentElement.lang = lang;
-  built = true;
-  grantKey = ''; // force the grant card to rebuild with the new strings
-}
-function render() {
-  if (!built) build();
-  // header badge
-  const badge = $('#conn-badge');
-  badge.className = 'b ' + (S.active ? 'b-warn' : S.connected ? 'b-ok' : 'b-muted');
-  const d = $('.dot', badge); d.className = 'dot' + (S.active || S.connected ? ' live' : '');
-  $('#conn-txt').textContent = S.active ? t('conn.live') : S.connected ? t('conn.on') : t('conn.off');
-  wrap.firstElementChild.hidden = S.connected;
-  copyBtn.disabled = !S.exe;
-  if (codeEl.textContent !== mcpConfig()) renderSetup();
-  // The grant card rebuilds only on structural changes; while a session
-  // is active just the countdown number updates in place.
-  const k = [S.connected, S.active, S.hotkey, lang].join('|');
-  if (k !== grantKey) { grantKey = k; renderGrant(); }
-  const c = $('.count', grantBody); if (c) c.textContent = fmt(S.remaining);
-  // sr announcements on session edges
-  if (S.active && !lastActive) {
-    $('main').scrollTop = 0;
-    $('#sr-live').textContent = t('sr.granted');
+  document.title = T('doc.title');
+  $('#foot-txt').textContent = T('foot');
+  $('#lang-en').setAttribute('aria-pressed', lang === 'en');
+  $('#lang-fr').setAttribute('aria-pressed', lang === 'fr');
+  const wrap = $('#wrap');
+  wrap.replaceChildren();
+
+  // ---- agent control card ----
+  const c1 = el('section', 'card');
+  const h1 = el('div', 'card-h');
+  const t1 = el('div', 'tt');
+  t1.append(el('h3', null, T('power.h')), el('p', null, T('power.p')));
+  h1.append(t1);
+  c1.append(h1);
+  const b1 = el('div', 'card-b');
+
+  power = el('button', 'power press');
+  power.type = 'button';
+  power.setAttribute('role', 'switch');
+  const sw = el('span', 'sw'); sw.setAttribute('aria-hidden', 'true');
+  const pt = el('span', 'pt');
+  pt.append(el('b'), el('small'));
+  power.append(sw, pt);
+  power.addEventListener('click', () => {
+    send({ type: ST.active ? 'stop' : 'grant' });
+  });
+  b1.append(power);
+
+  live = el('div', 'live');
+  live.hidden = true;
+  const lt = el('div', 'lt');
+  lt.append(el('b', null, T('live.b')), el('small', null, T('live.p')));
+  const stopBtn = el('button', 'btn solid-danger stop press', T('live.stop'));
+  stopBtn.type = 'button';
+  stopBtn.prepend(I('stop'));
+  stopBtn.addEventListener('click', () => send({ type: 'stop' }));
+  live.append(lt, stopBtn);
+  b1.append(live);
+  c1.append(b1);
+  wrap.append(c1);
+
+  // ---- setup card ----
+  const c2 = el('section', 'card');
+  const h2 = el('div', 'card-h');
+  const t2 = el('div', 'tt');
+  const h2t = el('h3'); h2t.prepend(I('plug')); h2t.append(T('setup.h'));
+  t2.append(h2t, el('p', null, T('setup.p')));
+  h2.append(t2);
+  c2.append(h2);
+  const b2 = el('div', 'card-b');
+  const code = el('pre', 'code');
+  code.id = 'cfg';
+  b2.append(code);
+  const row = el('div'); row.style.display = 'flex'; row.style.gap = '10px';
+  const copy = el('button', 'btn outline sm press', T('setup.copy'));
+  copy.type = 'button';
+  copy.prepend(I('copy'));
+  copy.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      copy.replaceChildren(I('check'), T('setup.copied'));
+      setTimeout(() => copy.replaceChildren(I('copy'), T('setup.copy')), 2000);
+    } catch { /* clipboard unavailable: user selects manually */ }
+  });
+  row.append(copy);
+  b2.append(row, el('p', 'note', T('setup.note')));
+  c2.append(b2);
+  wrap.append(c2);
+
+  // ---- safety card ----
+  const c3 = el('section', 'card');
+  const h3 = el('div', 'card-h');
+  const t3 = el('div', 'tt');
+  const h3t = el('h3'); h3t.prepend(I('shield')); h3t.append(T('safe.h'));
+  t3.append(h3t);
+  h3.append(t3);
+  c3.append(h3);
+  const b3 = el('div', 'card-b');
+  const safe = el('div', 'safe');
+  for (const [ic, k, hot] of [['bot', 'safe.1', false], ['eye', 'safe.2', false], ['mon', 'safe.3', false], ['zap', 'safe.4', true]]) {
+    const it = el('div', 'it');
+    it.append(I(ic));
+    const sp = el('span', null, T(k));
+    if (hot) sp.classList.add('hot');
+    it.append(sp);
+    safe.append(it);
   }
-  if (!S.active && lastActive) $('#sr-live').textContent = t('sr.stopped');
-  lastActive = S.active;
+  b3.append(safe);
+  c3.append(b3);
+  wrap.append(c3);
+
+  render();
+}
+
+function mcpConfig() {
+  const exe = ST.exe || 'PixPilot.exe';
+  return JSON.stringify({ mcpServers: { pixpilot: { command: exe, args: ['mcp'] } } }, null, 2);
+}
+
+function render() {
+  connBadge.className = 'b ' + (ST.connected ? 'b-ok' : 'b-muted');
+  connTxt.textContent = ST.connected ? T('conn.on') : T('conn.off');
+  connBadge.querySelector('.dot').className = 'dot' + (ST.connected ? ' live' : '');
+  if (power) {
+    power.setAttribute('aria-checked', ST.active);
+    power.disabled = !ST.active && !ST.hotkey;
+    const b = power.querySelector('.pt b');
+    const sm = power.querySelector('.pt small');
+    b.textContent = ST.active ? T('power.on') : T('power.off');
+    sm.textContent = !ST.hotkey && !ST.active
+      ? T('power.nohotkey')
+      : (ST.active ? T('power.on.d') : T('power.off.d'));
+  }
+  if (live) live.hidden = !ST.active;
+  const cfg = $('#cfg');
+  if (cfg) cfg.textContent = mcpConfig();
 }
 
 // ---------- language ----------
 function setLang(l) {
-  lang = STR[l] ? l : 'en';
-  store.set('pp-lang', lang);
-  $('#lang-en').setAttribute('aria-pressed', String(lang === 'en'));
-  $('#lang-fr').setAttribute('aria-pressed', String(lang === 'fr'));
-  built = false; // rebuild every string
-  render();
+  lang = l;
+  store.set('pp-lang', l);
+  send({ type: 'language', language: l });
+  build();
 }
 $('#lang-en').addEventListener('click', () => setLang('en'));
 $('#lang-fr').addEventListener('click', () => setLang('fr'));
 
 // ---------- host messages ----------
-if (wv) wv.addEventListener('message', ev => {
-  const m = ev.data;
-  if (!m || typeof m !== 'object') return;
-  switch (m.type) {
-    case 'state': {
-      const was = S;
-      S = {
-        connected: !!m.connected,
-        active: !!m.active,
-        remaining: Number(m.remaining) || 0,
-        window: m.window || null,
-        hotkey: !!m.hotkey,
-        exe: typeof m.exe === 'string' ? m.exe : was.exe,
-      };
-      if (S.connected && !was.connected) send({ type: 'windows' });
+if (wv) {
+  wv.addEventListener('message', e => {
+    const m = e.data;
+    if (!m || typeof m !== 'object') return;
+    if (m.type === 'state') {
+      const armed = !!m.active;
+      if (armed !== wasActive) {
+        toast(T(armed ? 't.armed' : 't.stopped'), true);
+        announce(T(armed ? 't.armed' : 't.stopped'));
+        wasActive = armed;
+      }
+      ST.connected = !!m.connected;
+      ST.active = armed;
+      ST.hotkey = !!m.hotkey;
+      if (m.exe) ST.exe = m.exe;
       render();
-      break;
+    } else if (m.type === 'error') {
+      toast(m.message || T('t.err'), false);
+      announce(m.message || T('t.err'));
     }
-    case 'windows': W = Array.isArray(m.windows) ? m.windows : []; windowsLoaded = true; if (grantKey) renderGrant(); break;
-    case 'error': toast(String(m.message || ''), false); break;
-  }
-});
+  });
+}
 
-// ---------- boot ----------
-setLang(lang);          // sets pressed states + renders
-applyTheme();
-setInterval(() => send({ type: 'state' }), 1000);
+// ---------- theme ----------
+const mq = matchMedia('(prefers-color-scheme: light)');
+const theme = () => {
+  document.documentElement.dataset.theme = mq.matches ? 'light' : 'dark';
+  send({ type: 'theme', light: mq.matches });
+};
+mq.addEventListener('change', theme);
+theme();
+
+build();
 send({ type: 'state' });
+setInterval(() => send({ type: 'state' }), 1000);
 })();
 </script>
 </body>
