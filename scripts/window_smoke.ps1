@@ -209,9 +209,12 @@ try {
     # ---- 3. real consent via UIA on the PixPilot window ----
     $step = 'consent ui'
     $root = Uia-Root
+    # WebView2 may expose a control before its accessible name is ready.
     $combo = Wait-Until {
-        @(Uia-FindAll $root ([System.Windows.Automation.ControlType]::ComboBox))[0]
-    } 30000 'target window picker (combo box)'
+        $matchesByName = @(Uia-FindAll $root ([System.Windows.Automation.ControlType]::ComboBox) |
+            Where-Object { $_.Current.Name -in @('Target window', "Fen$([char]0xea)tre cible") })
+        if ($matchesByName.Count -eq 1) { $matchesByName[0] }
+    } 15000 'named target window picker'
     $fr = $combo.Current.Name -eq "Fen$([char]0xea)tre cible"
     Assert ($combo.Current.Name -eq 'Target window' -or $fr) `
         "unexpected combo box (name not printed); aborting"
