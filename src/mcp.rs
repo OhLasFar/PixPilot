@@ -582,7 +582,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "type_text",
             title: "Type text",
-            desc: "Type Unicode text wherever the keyboard focus currently is.",
+            desc: "Type Unicode text wherever the keyboard focus currently is; inserts at the caret like a keyboard and never clears existing text.",
             input: obj(
                 json!({"text": {"type": "string", "description": "Text to type."}}),
                 &["text"],
