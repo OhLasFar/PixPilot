@@ -1,0 +1,241 @@
+name: Release
+
+# Pushing a tag `v*` builds the Windows release on GitHub and opens a
+# DRAFT GitHub Release with every artifact: the exe, the portable zip,
+# the Inno Setup installer, SHA256SUMS.txt and THIRD_PARTY_LICENSES.html.
+# The tag must match Cargo.toml's version exactly (`v<version>`). Tags
+# with a `-` (v0.1.0-beta.1) become pre-releases. Tag a commit only once
+# its CI is green.
+#
+# Dry run: Actions > Release > Run workflow builds the same files from
+# the chosen branch and uploads them as a workflow artifact, no release.
+# A manual dispatch can never create a release.
+#
+# No signing yet: artifacts are unsigned until certificate secrets and a
+# signing step are added deliberately.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build everything, upload as an artifact, create no release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: build + draft release (windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: write # create the draft release
+      actions: read # check that CI passed on the tagged commit
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Tag and version
+        id: v
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_EVENT_NAME -eq "push" -and $env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+            if ($tag -cne "v$ver") { throw "tag $tag does not match Cargo.toml version $ver (expected exactly v$ver)" }
+          } else {
+            $tag = "v$ver"
+            if ("${{ inputs.dry_run }}" -ne "true") { throw "a run without a tag must be a dry run" }
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "Building $tag (dry run: ${{ inputs.dry_run || false }})"
+
+      - name: CI is green on this commit
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $runs = gh run list --workflow ci.yml --commit "${{ github.sha }}" --json conclusion --jq '.[].conclusion'
+          if (-not ($runs -contains "success")) { throw "CI is not green on ${{ github.sha }} (got: $runs)" }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: MCP smoke test (disabled server must deny input)
+        shell: pwsh
+        run: ./scripts/mcp_smoke.ps1 -Exe target/release/PixPilot.exe
+
+      - name: unzip for install-action
+        # Runner image regression (actions/partner-runner-images#169):
+        # git-bash lost unzip and install-action cannot extract the
+        # tool zips without it.
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress | Out-Null
+          }
+          unzip -v | Select-Object -First 1
+
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-about
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.v.outputs.tag }}"
+          $name = "PixPilot-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+
+          # Third-party licenses for the Rust crates (cargo-about).
+          cargo about generate about.hbs --locked --fail -o dist/THIRD_PARTY_LICENSES.html
+          if ($LASTEXITCODE -ne 0) { throw "cargo about failed" }
+
+          Copy-Item target/release/PixPilot.exe "dist/$name/"
+          Copy-Item LICENSE, README.md, THIRD_PARTY_NOTICES.txt, dist/THIRD_PARTY_LICENSES.html "dist/$name/"
+          Copy-Item src/web/fonts/OFL.txt "dist/$name/OFL.txt"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          Copy-Item target/release/PixPilot.exe "dist/PixPilot.exe"
+
+          # Per-user installer, Inno Setup.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup not found" }
+          & $iscc /Q "/DAppVersion=$($tag.TrimStart('v'))" "/DSourceExe=$PWD/target/release/PixPilot.exe" "/DLicensesHtml=$PWD/dist/THIRD_PARTY_LICENSES.html" "/DOutputDir=$PWD/dist" packaging/windows/pixpilot.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $setup = "PixPilot-setup-$tag.exe"
+          if (-not (Test-Path "dist/$setup")) { throw "missing dist/$setup" }
+          Remove-Item -Recurse "dist/$name"
+
+      - name: Installer smoke (unattended, throwaway dir)
+        timeout-minutes: 5
+        # Use a fresh installation directory on the disposable runner.
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.v.outputs.tag }}"
+          $setup = "$PWD/dist/PixPilot-setup-$tag.exe"
+          $dir = Join-Path $env:RUNNER_TEMP "pixpilot-smoke-$([guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+          $p = Start-Process -FilePath $setup -WindowStyle Hidden -PassThru -Wait `
+            -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir"
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          $installed = Join-Path $dir "PixPilot.exe"
+          if (-not (Test-Path $installed)) { throw "no installed exe at $installed" }
+
+          # The installed binary must be byte-identical to the built one.
+          $want = (Get-FileHash target/release/PixPilot.exe -Algorithm SHA256).Hash
+          $got = (Get-FileHash $installed -Algorithm SHA256).Hash
+          if ($want -ne $got) { throw "installed exe hash mismatch: $got != $want" }
+          if (-not (Test-Path (Join-Path $dir 'OFL.txt'))) { throw "OFL.txt not installed" }
+          if (-not (Test-Path (Join-Path $dir 'THIRD_PARTY_LICENSES.html'))) { throw "THIRD_PARTY_LICENSES.html not installed" }
+
+          # Headless MCP smoke against the installed copy.
+          ./scripts/mcp_smoke.ps1 -Exe $installed
+          if ($LASTEXITCODE -ne 0) { throw "installed-binary smoke failed" }
+
+          # Uninstall silently and check it succeeded.
+          $unins = Get-ChildItem $dir -Filter 'unins*.exe' | Select-Object -First 1
+          if (-not $unins) { throw "no uninstaller in $dir" }
+          $u = Start-Process -FilePath $unins.FullName -WindowStyle Hidden -PassThru -Wait `
+            -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+          if ($u.ExitCode -ne 0) { throw "uninstaller exit code $($u.ExitCode)" }
+          if (Test-Path $installed) { throw "installed exe still present after uninstall" }
+          "Installer smoke PASS in $dir"
+
+      - name: Checksums and notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.v.outputs.tag }}"
+          Push-Location dist
+          Get-ChildItem -File | Where-Object Name -ne SHA256SUMS.txt | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content SHA256SUMS.txt -Encoding ascii
+          Pop-Location
+
+          $prev = git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1
+          $range = if ($prev) { "$prev..HEAD" } else { "HEAD" }
+          $log = (git log --pretty=format:'- %s' $range | Out-String).Trim()
+          @"
+          # PixPilot $tag
+
+          Optional standalone companion to PixTray for explicitly
+          user-authorized agent input control on Windows. Consent is
+          per-window, time-boxed, revocable at any moment with
+          Ctrl+Alt+F10, and never granted automatically.
+
+          ## Quickstart
+
+          1. Run ``PixPilot-setup-$tag.exe`` (per-user install, no admin
+             rights) or unzip ``PixPilot-$tag-windows-x64.zip``.
+          2. Start ``PixPilot.exe``: the control center shows the MCP
+             server entry to paste into your agent client config:
+
+             ``{ "mcpServers": { "pixpilot": { "command": "C:\\Users\\you\\AppData\\Local\\Programs\\PixPilot\\PixPilot.exe", "args": ["mcp"] } } }``
+
+          3. Close the setup window and restart the client. In the new
+             PixPilot window, pick a target window and a time limit,
+             press **Grant control** and tick the consent box. Stop any
+             time with **Stop now** or **Ctrl+Alt+F10**.
+
+          Installing grants nothing: no input is ever sent without an
+          explicit, time-boxed consent session.
+
+          Artifacts: ``PixPilot.exe`` (portable exe), the
+          ``PixPilot-$tag-windows-x64.zip`` portable archive,
+          ``PixPilot-setup-$tag.exe`` (per-user installer, no admin
+          rights), ``SHA256SUMS.txt`` and ``THIRD_PARTY_LICENSES.html``.
+
+          ## All changes
+
+          $log
+
+          > This build is not code-signed: SmartScreen may ask "Run
+          > anyway". Check the files against ``SHA256SUMS.txt``.
+          "@ | Set-Content dist/RELEASE_NOTES.md -Encoding utf8
+          Get-Content dist/SHA256SUMS.txt
+          Get-Content dist/RELEASE_NOTES.md | Select-Object -First 60
+
+      - name: Upload (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixpilot-${{ steps.v.outputs.tag }}-dry-run
+          path: dist/
+
+      - name: Draft release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.v.outputs.tag }}"
+          $files = Get-ChildItem dist -File | Where-Object Name -ne RELEASE_NOTES.md | ForEach-Object FullName
+          $a = @($tag) + $files + @("--draft", "--title", "PixPilot $tag", "--notes-file", "dist/RELEASE_NOTES.md")
+          if ($tag.Contains("-")) { $a += "--prerelease" }
+          gh release create @a
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          "Draft ready: open the release on GitHub, read it, then Publish."

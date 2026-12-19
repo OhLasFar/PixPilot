@@ -1,0 +1,25 @@
+# cargo-about: THIRD_PARTY_LICENSES.html for every release.
+# Same spirit as PixTray's about.toml: permissive licenses plus
+# GPL-3.0-or-later (the project reuses PixTray GPL assets).
+accepted = [
+    "0BSD",
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "GPL-3.0-or-later",
+    "NCSA",
+    "Zlib",
+]
+# The shipped binary only: Windows x64.
+targets = ["x86_64-pc-windows-msvc"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

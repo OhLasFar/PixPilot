@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PixPilot: third-party licenses</title>
+<style>
+body{font:14px/1.5 system-ui,sans-serif;max-width:920px;margin:32px auto;padding:0 16px;color:#1b1320}
+h1{font-size:24px}h2{font-size:18px;margin-top:32px}
+ul.crates{columns:2}
+pre{white-space:pre-wrap;background:#f6f3f7;padding:12px;border-radius:8px;font-size:12px}
+</style>
+</head>
+<body>
+<h1>Third-party licenses</h1>
+<p>PixPilot is GPL-3.0-or-later. It is built with the Rust crates below,
+each under its own license. Fonts: Figtree, Syne and JetBrains Mono, SIL
+Open Font License 1.1 (see <code>OFL.txt</code> in the source).</p>
+<h2>Overview</h2>
+<ul>
+{{#each overview}}<li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+{{/each}}
+</ul>
+{{#each licenses}}
+<h2 id="{{id}}">{{name}}</h2>
+<p>Used by:</p>
+<ul class="crates">
+{{#each used_by}}<li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>
