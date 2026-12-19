@@ -184,8 +184,9 @@ jobs:
 
           Optional standalone companion to PixTray for explicitly
           user-authorized agent input control on Windows. Consent is
-          per-window, time-boxed, revocable at any moment with
-          Ctrl+Alt+F10, and never granted automatically.
+          scoped to one window or the full desktop, time-boxed or
+          until stopped, revocable at any moment with Ctrl+Alt+F10,
+          and never granted automatically.
 
           ## Quickstart
 
@@ -197,12 +198,15 @@ jobs:
              ``{ "mcpServers": { "pixpilot": { "command": "C:\\Users\\you\\AppData\\Local\\Programs\\PixPilot\\PixPilot.exe", "args": ["mcp"] } } }``
 
           3. Close the setup window and restart the client. In the new
-             PixPilot window, pick a target window and a time limit,
-             press **Grant control** and tick the consent box. Stop any
-             time with **Stop now** or **Ctrl+Alt+F10**.
+             PixPilot window, pick **One window** (default) or **Full
+             desktop**, pick a time limit, press the grant button and
+             tick the consent box. Stop any time with **Stop now** or
+             **Ctrl+Alt+F10**.
 
           Installing grants nothing: no input is ever sent without an
-          explicit, time-boxed consent session.
+          explicit, local consent session. A full-desktop grant lets the
+          agent see every monitor and act anywhere; only choose it for a
+          client you trust.
 
           Artifacts: ``PixPilot.exe`` (portable exe), the
           ``PixPilot-$tag-windows-x64.zip`` portable archive,

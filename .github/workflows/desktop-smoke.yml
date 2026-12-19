@@ -1,0 +1,45 @@
+name: Desktop smoke (disposable)
+
+# Isolated live smoke test of the desktop backend. Runs ONLY on a
+# disposable GitHub-hosted Windows runner, never on self-hosted runners
+# or developer machines. The tests additionally refuse at runtime unless
+# GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted and
+# PIXPILOT_TEST_DISPOSABLE=1 are all set.
+
+on:
+  push:
+    branches: [feature/desktop-control]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    if: github.repository == 'OhLasFar/PixPilot'
+    env:
+      PIXPILOT_TEST_DISPOSABLE: "1"
+    steps:
+      - name: Require a disposable runner
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a GitHub-hosted runner' }
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Desktop smoke tests (opt-in, ignored by default)
+        run: cargo test --locked --test desktop_smoke -- --ignored --nocapture --test-threads=1
+      - name: Upload smoke results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: desktop-smoke-results
+          path: desktop-smoke-results.txt
+          if-no-files-found: ignore

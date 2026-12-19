@@ -279,6 +279,7 @@ try {
     Wait-Until { (Call-Tool 'status').result.structuredContent.state -eq 'active' } 10000 'active session' | Out-Null
     $st = (Call-Tool 'status').result.structuredContent
     Assert ($st.state -eq 'active') 'status did not turn active'
+    Assert ($st.scope -eq 'window') 'grant must be limited to the test window'
     Assert ($st.window.title -ceq $title) 'authorized window title is not our unique test window; aborting'
     Assert ($st.window.id.Split('.')[0] -eq [SmokeTarget]::Hwnd.ToInt64().ToString('x')) 'incorrect target HWND'
     Wait-Until { [Fg]::GetForegroundWindow() -eq [SmokeTarget]::Hwnd } 10000 'test window foreground' | Out-Null
@@ -299,6 +300,12 @@ try {
     Assert ($null -eq $r.error -and $r.result.isError -ne $true) "click failed"
     Wait-Until { ($c = [SmokeTarget]::Counters()) -and $c[0] -ge 1 -and $c[1] -ge 1 } 8000 'mouse down/up counters' | Out-Null
     Write-Host 'PASS click observed'
+
+    $step = 'window scope isolation'
+    Require-Foreground
+    $r = Call-Tool 'press_key' @{ key = 'ctrl+a' }
+    Assert ($r.result.isError -eq $true) 'window mode accepted a desktop shortcut'
+    Write-Host 'PASS desktop shortcut refused in window mode'
 
     $step = 'type_text'
     Require-Foreground

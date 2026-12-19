@@ -11,6 +11,8 @@
 //!   `webhost.rs` (GPL-3.0-or-later).
 //! - [`mcp`]: the rmcp stdio server exposing the input tools.
 //! - [`input`]: window enumeration, focus and input injection.
+//! - [`desktop_data`]: clipboard and screenshot access guarded by a
+//!   whole-desktop grant.
 
 pub mod session;
 pub mod state;
@@ -18,10 +20,12 @@ pub mod state;
 #[cfg(target_os = "windows")]
 pub mod control;
 #[cfg(target_os = "windows")]
+pub mod desktop_data;
+#[cfg(target_os = "windows")]
 pub mod input;
 #[cfg(target_os = "windows")]
 pub mod mcp;
 #[cfg(target_os = "windows")]
 pub mod webhost;
 
-pub use session::{ActiveGrant, Denial, SessionManager};
+pub use session::{ActiveGrant, Denial, GrantScope, SessionManager};
