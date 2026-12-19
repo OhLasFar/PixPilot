@@ -227,11 +227,9 @@ fn on_grant(v: &Value) {
         post_error("the selected window no longer exists");
         return;
     }
-    let granted = sh
-        .session
-        .lock()
-        .map(|mut s| s.grant(id, Duration::from_secs(seconds), Instant::now()))
-        .unwrap_or(false);
+    let granted = sh.session.lock().is_ok_and(|mut s| {
+        sh.is_connected() && s.grant(id, Duration::from_secs(seconds), Instant::now())
+    });
     if !granted {
         post_error("could not start the session");
         return;
@@ -271,7 +269,7 @@ fn on_app() {
 /// Revoke the session if one is active; refreshes the indicator.
 fn revoke() -> bool {
     let Some(sh) = shared() else { return false };
-    let changed = sh.session.lock().map(|mut s| s.revoke()).unwrap_or(false);
+    let changed = sh.session.lock().is_ok_and(|mut s| s.revoke());
     refresh_indicator(&sh);
     changed
 }

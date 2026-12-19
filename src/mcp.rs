@@ -216,8 +216,7 @@ fn run_action(shared: &Shared, grant: ActiveGrant, action: Action) -> Result<(),
         shared
             .session
             .lock()
-            .map(|s| s.is_live(generation, Instant::now()))
-            .unwrap_or(false)
+            .is_ok_and(|s| s.is_live(generation, Instant::now()))
     })
     .map_err(|e| ("INPUT_FAILED".to_string(), e))
 }
@@ -487,12 +486,12 @@ impl ServerHandler for PilotServer {
             .with_instructions(INSTRUCTIONS)
     }
 
-    async fn list_tools(
+    fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(tool_list()))
+    ) -> impl Future<Output = Result<ListToolsResult, McpError>> {
+        std::future::ready(Ok(ListToolsResult::with_all_items(tool_list())))
     }
 
     async fn call_tool(
