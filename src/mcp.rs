@@ -28,7 +28,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps a session authorized in the PixPilot window (Ctrl+Alt+F10 stops you instantly). Call status first and read `scope`: `window` positions are client-relative inside the authorized window; `desktop` positions are absolute virtual-screen pixels and unlock clipboard_read, clipboard_write, clipboard_files and screenshot. If state is \"disabled\", stop: you cannot request consent yourself; only the user can grant it. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -97,13 +97,12 @@ impl PilotServer {
                 Err(e) => eprintln!("PixPilot mcp: serve: {e}"),
             }
             // Disconnect (or a failed handshake), before the runtime is
-            // torn down: no grant may land from now on, revoke any live
-            // session, then give an in-flight action a bounded window to
-            // release held buttons or keys.
+            // torn down: no action may land from now on. The armed grant
+            // in session.json survives: it is the user's consent, not
+            // the client's session; a new mcp process picks it right up.
+            // Give an in-flight action a bounded window to release held
+            // buttons or keys.
             shared.connected.store(false, Ordering::SeqCst);
-            if let Ok(mut s) = shared.session.lock() {
-                s.revoke();
-            }
             state::drain_actions(&shared);
         });
         0
@@ -133,7 +132,7 @@ impl PilotServer {
     /// grant lives, an active scope plus its target geometry. Window
     /// geometry stays client-relative; desktop geometry is the virtual
     /// screen across all monitors. `remaining_seconds` is null for a grant
-    /// that lasts until stop or disconnect.
+    /// that lasts until the user stops it.
     fn status(&self) -> CallToolResult {
         let Some(g) = self.current_grant() else {
             return json_result(&json!({"state": "disabled", "scope": null}));
@@ -543,7 +542,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "status",
             title: "Consent status",
-            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until stop or disconnect. Only the user can grant access in PixPilot.",
+            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until the user stops it. Only the user can grant access in PixPilot.",
             input: obj(json!({}), &[]),
             output: Some(status_out.clone()),
             read_only: true,
@@ -699,6 +698,33 @@ fn catalogue() -> Vec<Def> {
             destructive: false,
             open_world: false,
         },
+        Def {
+            name: "report_bug",
+            title: "Prepare a PixPilot bug report",
+            desc: "When PixPilot itself misbehaves (a tool errors, hangs or returns something wrong), prepare a GitHub issue for its maintainers. Give your agent name and model so the maintainers know which agent found it. Returns a title and an English Markdown body with your description, your agent and model, PixPilot and system versions. PixPilot sends nothing: show the report to the user and, with their OK, file it with the returned gh command (body on stdin) or let them open the returned URL. Reports must be in English.",
+            input: obj(
+                json!({
+                    "title": {"type": "string", "maxLength": 120, "description": "Short English summary, e.g. \"move_mouse lands on the wrong monitor\""},
+                    "what_happened": {"type": "string", "maxLength": 4000, "description": "English: what you were doing, what PixPilot did, what you expected"},
+                    "tool": {"type": "string", "description": "The PixPilot tool that failed, if any"},
+                    "error": {"type": "string", "maxLength": 2000, "description": "Error code and message you got"},
+                    "agent": {"type": "string", "maxLength": 64, "description": "Your product name, e.g. \"Claude Code\", \"Devin\", \"Cursor\", \"Codex\""},
+                    "model": {"type": "string", "maxLength": 64, "description": "The exact model id you run on"}
+                }),
+                &["title", "what_happened", "agent", "model"],
+            ),
+            output: Some(json!({"type": "object", "properties": {
+                    "repo": {"type": "string"},
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "labels": {"type": "array", "items": {"type": "string"}},
+                    "gh_command": {"type": "string"},
+                    "new_issue_url": {"type": "string"}
+                }, "required": ["repo", "title", "body", "gh_command", "new_issue_url"]})),
+            read_only: true,
+            destructive: false,
+            open_world: false,
+        },
     ]
 }
 
@@ -745,7 +771,7 @@ impl ServerHandler for PilotServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let result = match request.name.as_ref() {
@@ -770,6 +796,16 @@ impl ServerHandler for PilotServer {
                 Err(e) => error_result("INVALID_ARGUMENT", &e),
             },
             "screenshot" => self.screenshot().await,
+            "report_bug" => {
+                let (name, version) = context.peer.peer_info().map_or_else(
+                    || (String::from("mcp-client"), String::new()),
+                    |i| (i.client_info.name.clone(), i.client_info.version.clone()),
+                );
+                match crate::report::build(&name, &version, &args) {
+                    Ok(v) => json_result(&v),
+                    Err((code, msg)) => error_result(&code, &msg),
+                }
+            }
             // Unknown tool: a protocol error, as the MCP spec says.
             other => {
                 return Err(McpError::invalid_params(
@@ -805,6 +841,7 @@ mod tests {
             "clipboard_write",
             "clipboard_files",
             "screenshot",
+            "report_bug",
         ] {
             assert!(names.contains(&n.to_string()), "missing tool {n}");
         }
@@ -852,7 +889,7 @@ mod tests {
 
     #[test]
     fn status_is_disabled_without_consent() {
-        let server = PilotServer::new(Shared::new(true, false));
+        let server = PilotServer::new(shared());
         let r = server.status();
         assert_ne!(r.is_error, Some(true));
         let s = r.structured_content.unwrap();
@@ -860,23 +897,28 @@ mod tests {
         assert_eq!(s["scope"], Value::Null);
     }
 
-    fn grant(shared: &Shared) -> ActiveGrant {
-        grant_scope(shared, GrantScope::window("0x1"))
+    /// An isolated `Shared` on a temp session file: tests never touch the
+    /// real user consent state.
+    fn shared() -> Arc<Shared> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        Shared::with_session(
+            crate::session::SessionManager::at(dir.join("session.json")),
+            true,
+            false,
+        )
     }
 
-    fn grant_scope(shared: &Shared, scope: GrantScope) -> ActiveGrant {
+    /// Arm the shared consent file (desktop, until stop) and return the
+    /// live grant.
+    fn grant(shared: &Shared) -> ActiveGrant {
         let mut s = shared.session.lock().unwrap();
-        s.grant(
-            scope,
-            Some(std::time::Duration::from_secs(60)),
-            Instant::now(),
-        );
+        s.grant(&GrantScope::Desktop, None, Instant::now());
         s.authorized(Instant::now()).unwrap()
     }
 
     #[test]
     fn concurrent_action_is_rejected_as_busy() {
-        let shared = Shared::new(true, false);
+        let shared = shared();
         let captured = grant(&shared);
         let _in_flight = shared.action_lock.lock().unwrap();
         let err = run_action(&shared, &captured, Action::Move(0, 0)).unwrap_err();
@@ -885,7 +927,7 @@ mod tests {
 
     #[test]
     fn captured_grant_dies_on_revoke() {
-        let shared = Shared::new(true, false);
+        let shared = shared();
         let captured = grant(&shared);
         shared.session.lock().unwrap().revoke();
         let err = run_action(&shared, &captured, Action::Move(0, 0)).unwrap_err();
@@ -893,17 +935,13 @@ mod tests {
     }
 
     #[test]
-    fn stop_and_regrant_same_window_cannot_revive_a_captured_grant() {
-        let shared = Shared::new(true, false);
+    fn stop_and_regrant_cannot_revive_a_captured_grant() {
+        let shared = shared();
         let captured = grant(&shared);
         {
             let mut s = shared.session.lock().unwrap();
             s.revoke();
-            s.grant(
-                GrantScope::window("0x1"),
-                Some(std::time::Duration::from_secs(300)),
-                Instant::now(),
-            );
+            s.grant(&GrantScope::Desktop, None, Instant::now());
         }
         let err = run_action(&shared, &captured, Action::Move(0, 0)).unwrap_err();
         assert_eq!(err.0, "NOT_AUTHORIZED");
@@ -916,22 +954,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let server = PilotServer::new(Shared::new(true, false));
-            let r = server.clipboard_read().await;
-            assert_eq!(r.is_error, Some(true));
-        });
-    }
-
-    #[test]
-    fn desktop_data_rejects_a_window_grant() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let shared = Shared::new(true, false);
-            grant(&shared);
-            let server = PilotServer::new(Arc::clone(&shared));
+            let server = PilotServer::new(shared());
             let r = server.clipboard_read().await;
             assert_eq!(r.is_error, Some(true));
         });
@@ -939,8 +962,8 @@ mod tests {
 
     #[test]
     fn revoked_during_read_discards_result() {
-        let shared = Shared::new(true, false);
-        let captured = grant_scope(&shared, GrantScope::Desktop);
+        let shared = shared();
+        let captured = grant(&shared);
         let result = run_desktop_data(&shared, &captured, true, |_| {
             shared.session.lock().unwrap().revoke();
             Ok("sample")
@@ -950,24 +973,28 @@ mod tests {
 
     #[test]
     fn stale_desktop_data_grant_is_dropped() {
-        let shared = Shared::new(true, false);
-        let captured = grant_scope(&shared, GrantScope::Desktop);
+        let shared = shared();
+        let captured = grant(&shared);
         shared.session.lock().unwrap().revoke();
         let err = run_desktop_data(&shared, &captured, true, |_| Ok(())).unwrap_err();
         assert_eq!(err.0, "NOT_AUTHORIZED");
     }
 
     #[test]
+    fn armed_status_reports_the_desktop() {
+        let shared = shared();
+        grant(&shared);
+        let server = PilotServer::new(Arc::clone(&shared));
+        let s = server.status().structured_content.unwrap();
+        assert_eq!(s["state"], "active");
+        assert_eq!(s["scope"], "desktop");
+        assert_eq!(s["remaining_seconds"], Value::Null);
+    }
+
+    #[test]
     fn stop_revokes_and_reports_disabled() {
-        let shared = Shared::new(true, false);
-        {
-            let mut s = shared.session.lock().unwrap();
-            s.grant(
-                GrantScope::window("0x1"),
-                Some(std::time::Duration::from_secs(60)),
-                Instant::now(),
-            );
-        }
+        let shared = shared();
+        grant(&shared);
         let server = PilotServer::new(Arc::clone(&shared));
         let r = server.stop();
         assert_eq!(r.structured_content.unwrap()["state"], "disabled");

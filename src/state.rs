@@ -38,13 +38,31 @@ impl Shared {
     /// Build the shared state for one process run. `mcp_mode` is `true`
     /// when an MCP client launched us; `connected` still starts `false`
     /// and is only raised once the protocol handshake has succeeded.
+    /// `headless` detaches the session entirely (`mcp --headless` can
+    /// never be granted).
     #[must_use]
     pub fn new(mcp_mode: bool, headless: bool) -> std::sync::Arc<Self> {
+        let session = if headless {
+            SessionManager::detached()
+        } else {
+            SessionManager::new()
+        };
+        Self::with_session(session, mcp_mode, headless)
+    }
+
+    /// Shared state over an explicit session file (tests, isolated
+    /// profiles).
+    #[must_use]
+    pub fn with_session(
+        session: SessionManager,
+        _mcp_mode: bool,
+        headless: bool,
+    ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            session: Mutex::new(SessionManager::new()),
+            session: Mutex::new(session),
             action_lock: Mutex::new(()),
             connected: AtomicBool::new(false),
-            interactive: mcp_mode && !headless,
+            interactive: !headless,
             headless,
             hotkey_ok: AtomicBool::new(false),
             quit: AtomicBool::new(false),

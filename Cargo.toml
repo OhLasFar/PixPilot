@@ -33,8 +33,13 @@ tokio = { version = "1", features = ["rt", "macros", "io-std", "sync", "time"] }
 base64 = "0.23"
 png = "0.18"
 
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 # Local consent UI: WebView2 host adapted from PixTray's webhost.rs.
+# Tray icon: same crate as PixTray.
+tray-icon = "0.26"
 webview2-com = "0.39.1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
