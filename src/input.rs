@@ -78,6 +78,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 mod desktop;
+pub mod elements;
 mod postmsg;
 mod uia;
 pub use desktop::{desktop_bounds, perform_desktop, validate_desktop_key};

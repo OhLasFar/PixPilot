@@ -79,7 +79,7 @@ fn invoke_at(automation: &IUIAutomation, screen: POINT, root: HWND) -> windows::
 
 /// COM init (once per thread) plus a fresh `IUIAutomation`.
 #[allow(unsafe_code)]
-fn automation() -> windows::core::Result<IUIAutomation> {
+pub(super) fn automation() -> windows::core::Result<IUIAutomation> {
     unsafe {
         // Best effort: RPC_E_CHANGED_MODE means the thread already runs
         // a single-threaded apartment UIA can still marshal through.
