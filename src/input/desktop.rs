@@ -445,7 +445,7 @@ fn hit_is_protected(pt: POINT) -> bool {
 /// owner walk is what keeps a `PixPilot` popup out of reach, and the
 /// class check covers windows owned by other `PixPilot` instances.
 #[allow(unsafe_code)]
-fn window_is_consent(mut hwnd: HWND) -> bool {
+pub(super) fn window_is_consent(mut hwnd: HWND) -> bool {
     // SAFETY: every call is a read-only query on a live handle and the
     // owner walk is bounded by OWNER_WALK.
     unsafe {
@@ -556,7 +556,7 @@ fn scroll_chunks(mut detents: i32) -> Result<impl Iterator<Item = i32>, String> 
 /// One entry in a validated desktop text stream: either a single UTF-16
 /// code unit for `KEYEVENTF_UNICODE` or a real key press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextEvent {
+pub(super) enum TextEvent {
     /// One UTF-16 code unit (a surrogate pair is two entries).
     Unit(u16),
     /// A real key press: `Return` for newlines, `Tab` for tabs.
@@ -570,7 +570,7 @@ enum TextEvent {
 /// become a single `Return` press and `\t` becomes `Tab`; every other
 /// control character is rejected because `KEYEVENTF_UNICODE` cannot
 /// deliver it reliably.
-fn desktop_text_events(text: &str) -> Result<Vec<TextEvent>, String> {
+pub(super) fn desktop_text_events(text: &str) -> Result<Vec<TextEvent>, String> {
     if text.is_empty() {
         return Err(String::from("text is empty"));
     }
@@ -623,9 +623,9 @@ fn desktop_button_inputs(name: &str) -> Result<(INPUT, INPUT, bool), String> {
 
 /// A validated chord: modifiers to hold, in the order written, plus the
 /// one key to press and release under them.
-struct Chord {
-    modifiers: Vec<u16>,
-    key: u16,
+pub(super) struct Chord {
+    pub(super) modifiers: Vec<u16>,
+    pub(super) key: u16,
 }
 
 impl Chord {
@@ -666,7 +666,7 @@ fn modifier_class(vk: u16) -> Option<ModClass> {
 /// Parse chord notation: `modifier+modifier+key`, case-insensitive.
 /// Examples: `ctrl+shift+s`, `win+e`, `alt+tab`, `ctrl+c`, `alt+f4`.
 /// A lone modifier (`win`, `ctrl`, ...) is a press of that key itself.
-fn parse_desktop_key(spec: &str) -> Result<Chord, String> {
+pub(super) fn parse_desktop_key(spec: &str) -> Result<Chord, String> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Err(String::from("key is empty"));
