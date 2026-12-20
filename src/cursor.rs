@@ -21,7 +21,7 @@ pub mod paint;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -206,6 +206,77 @@ pub fn enable() {
     ENABLED.store(true, Ordering::SeqCst);
 }
 
+/// While the agent works on the hidden agent desktop its cursor is not
+/// drawn over the user's screen: actions update this pose and the
+/// viewer draws it into the agent desktop's picture.
+static VIRTUAL: AtomicBool = AtomicBool::new(false);
+/// Last point, last click, last activity.
+type Pose = (i32, i32, Option<Instant>, Instant);
+static POSE: Mutex<Option<Pose>> = Mutex::new(None);
+
+/// The agent cursor's pose on the agent desktop, for the viewer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualPose {
+    pub x: i32,
+    pub y: i32,
+    /// Seconds since the last click, while its feedback still plays.
+    pub since_click: Option<f32>,
+    /// Seconds since the last action of any kind.
+    pub since_activity: f32,
+}
+
+/// Switch between the on-screen overlay (`false`) and the virtual pose
+/// drawn by the viewer (`true`).
+pub fn set_virtual(on: bool) {
+    VIRTUAL.store(on, Ordering::SeqCst);
+    if on {
+        hide();
+    }
+}
+
+fn is_virtual() -> bool {
+    VIRTUAL.load(Ordering::SeqCst)
+}
+
+fn record(at: Option<(i32, i32)>, click: bool) {
+    if let Ok(mut pose) = POSE.lock() {
+        let now = Instant::now();
+        let (x, y, clicked, _) = pose.unwrap_or((0, 0, None, now));
+        let (x, y) = at.unwrap_or((x, y));
+        *pose = Some((x, y, if click { Some(now) } else { clicked }, now));
+    }
+}
+
+/// The current virtual pose, if the agent acted on the agent desktop.
+#[must_use]
+pub fn virtual_pose() -> Option<VirtualPose> {
+    let pose = (*POSE.lock().ok()?)?;
+    let (x, y, clicked, activity) = pose;
+    let since_click = clicked
+        .map(|t| t.elapsed().as_secs_f32())
+        .filter(|s| *s < 0.6);
+    Some(VirtualPose {
+        x,
+        y,
+        since_click,
+        since_activity: activity.elapsed().as_secs_f32(),
+    })
+}
+
+/// The tinted name-tag label for `id` at `scale` (for the viewer).
+#[must_use]
+pub fn label_pixmap(id: &Identity, scale: f32) -> Option<tiny_skia::Pixmap> {
+    #[cfg(target_os = "windows")]
+    {
+        overlay::label(&id.name, scale).and_then(|l| paint::tint_label(&l, id.color.on()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (id, scale);
+        None
+    }
+}
+
 fn active() -> bool {
     ENABLED.load(Ordering::SeqCst) && Prefs::load().enabled != Some(false)
 }
@@ -311,6 +382,10 @@ fn push_look() {}
 pub fn glide_to(x: i32, y: i32) {
     #[cfg(target_os = "windows")]
     {
+        if is_virtual() {
+            record(Some((x, y)), false);
+            return;
+        }
         if !active() {
             return;
         }
@@ -328,6 +403,10 @@ pub fn glide_to(x: i32, y: i32) {
 pub fn glide_async(x: i32, y: i32) {
     #[cfg(target_os = "windows")]
     {
+        if is_virtual() {
+            record(Some((x, y)), false);
+            return;
+        }
         #[allow(clippy::cast_precision_loss)]
         send(overlay::Cmd::Glide((x as f32, y as f32), None));
     }
@@ -337,12 +416,20 @@ pub fn glide_async(x: i32, y: i32) {
 
 /// Click feedback (squish + ripple) where the cursor is.
 pub fn click() {
+    if is_virtual() {
+        record(None, true);
+        return;
+    }
     #[cfg(target_os = "windows")]
     send(overlay::Cmd::Click);
 }
 
 /// Typing feedback: a soft pulse and the name tag.
 pub fn typing() {
+    if is_virtual() {
+        record(None, false);
+        return;
+    }
     #[cfg(target_os = "windows")]
     send(overlay::Cmd::Type);
 }

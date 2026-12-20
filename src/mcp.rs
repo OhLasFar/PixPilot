@@ -28,7 +28,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer (launch apps there with launch_app). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -149,7 +149,86 @@ impl PilotServer {
             "desktop": input::desktop_bounds(),
             "remaining_seconds": remaining,
             "cursor": crate::cursor::identity().to_json(),
+            "workspace": desktop_state(),
         }))
+    }
+
+    /// `use_desktop`: act on the user's desktop or on the hidden agent
+    /// desktop. Needs the desktop grant (it decides where input goes).
+    fn use_desktop(&self, args: &Value) -> CallToolResult {
+        if let Err((code, msg)) = self.desktop_grant() {
+            return error_result(&code, &msg);
+        }
+        let agent = match args.get("desktop").and_then(Value::as_str) {
+            Some("agent") => true,
+            Some("user") => false,
+            _ => {
+                return error_result(
+                    "INVALID_ARGUMENT",
+                    "`desktop` must be \"user\" or \"agent\"",
+                );
+            }
+        };
+        if let Err(e) = crate::agentdesk::set_active(agent) {
+            return error_result("DESKTOP_FAILED", &e);
+        }
+        crate::cursor::set_virtual(agent);
+        if agent {
+            crate::viewer::open();
+        } else {
+            crate::agentdesk::show_user();
+        }
+        json_result(&desktop_state())
+    }
+
+    /// `launch_app`: start an app on the agent desktop and report the
+    /// windows it opened there.
+    async fn launch_app(&self, args: &Value) -> CallToolResult {
+        if let Err((code, msg)) = self.desktop_grant() {
+            return error_result(&code, &msg);
+        }
+        if !crate::agentdesk::active() {
+            return error_result(
+                "INVALID_ARGUMENT",
+                "launch_app only works on the agent desktop: call use_desktop with desktop \"agent\" first",
+            );
+        }
+        let (app, app_args) = match parse_launch(args) {
+            Ok(v) => v,
+            Err(e) => return error_result("INVALID_ARGUMENT", &e),
+        };
+        let launched = tokio::task::spawn_blocking(move || {
+            let before = crate::agentdesk::window_pids();
+            let (pid, exe) = crate::agentdesk::launch(&app, &app_args)?;
+            // Wait (bounded) for the app's first window on the agent desktop.
+            let deadline = Instant::now() + std::time::Duration::from_secs(8);
+            let mut appeared = false;
+            while Instant::now() < deadline {
+                let now = crate::agentdesk::window_pids();
+                if now.contains(&pid) || now.iter().any(|p| !before.contains(p)) {
+                    appeared = true;
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let windows = crate::agentdesk::run(input::windows)?;
+            Ok::<_, String>((pid, exe, appeared, windows))
+        })
+        .await;
+        match launched {
+            Ok(Ok((pid, exe, appeared, windows))) => {
+                let mut out = json!({"pid": pid, "exe": exe, "windows": windows});
+                if !appeared {
+                    out["note"] = json!(
+                        "no new window appeared on the agent desktop: a single-instance app (a browser that is already running, Office, Explorer) may have opened it on the user's desktop instead; start it with its own profile, e.g. a browser with --user-data-dir"
+                    );
+                }
+                json_result(&out)
+            }
+            Ok(Err(e)) => error_result("LAUNCH_FAILED", &e),
+            Err(e) => error_result("INTERNAL", &e.to_string()),
+        }
     }
 
     /// `set_cursor`: the agent names and styles its own cursor. Works
@@ -178,8 +257,15 @@ impl PilotServer {
         target: Option<input::MessageTarget>,
     ) -> CallToolResult {
         let shared = Arc::clone(&self.shared);
-        match tokio::task::spawn_blocking(move || run_action(&shared, &grant, action, target)).await
-        {
+        let job = move || {
+            if crate::agentdesk::active() {
+                crate::agentdesk::run(move || run_action(&shared, &grant, action, target))
+                    .unwrap_or_else(|e| Err(("INPUT_FAILED".to_string(), e)))
+            } else {
+                run_action(&shared, &grant, action, target)
+            }
+        };
+        match tokio::task::spawn_blocking(job).await {
             Ok(Ok(backend)) => json_result(&json!({"ok": true, "backend": backend})),
             Ok(Err((code, msg))) => error_result(&code, &msg),
             Err(e) => error_result("INTERNAL", &e.to_string()),
@@ -232,7 +318,17 @@ impl PilotServer {
     {
         let grant = self.desktop_grant()?;
         let shared = Arc::clone(&self.shared);
-        tokio::task::spawn_blocking(move || run_desktop_data(&shared, &grant, sensitive, f))
+        let job = move || {
+            if crate::agentdesk::active() {
+                // On the agent desktop's own thread, window and UIA calls
+                // see the agent desktop.
+                crate::agentdesk::run(move || run_desktop_data(&shared, &grant, sensitive, f))
+                    .unwrap_or_else(|e| Err(("DESKTOP_FAILED".to_string(), e)))
+            } else {
+                run_desktop_data(&shared, &grant, sensitive, f)
+            }
+        };
+        tokio::task::spawn_blocking(job)
             .await
             .map_err(|e| ("INTERNAL".to_string(), e.to_string()))?
     }
@@ -278,7 +374,11 @@ impl PilotServer {
     async fn screenshot(&self) -> CallToolResult {
         match self
             .desktop_call(true, |authorized| {
-                let png = desktop_data::screenshot(authorized)?;
+                let png = if crate::agentdesk::active() {
+                    crate::agentdesk::screenshot_png()?
+                } else {
+                    desktop_data::screenshot(authorized)?
+                };
                 Ok(base64::engine::general_purpose::STANDARD.encode(png))
             })
             .await
@@ -370,6 +470,13 @@ fn run_action(
         (&grant.scope, &target, &action),
         (GrantScope::Desktop, None, Action::Move(..))
     ) && crate::cursor::preserve_pointer();
+    // The hidden agent desktop never receives SendInput: route every
+    // action to the background backend there.
+    let target = if crate::agentdesk::active() && target.is_none() {
+        Some(agent_target(&action)?)
+    } else {
+        target
+    };
     let result = match (&grant.scope, target) {
         (GrantScope::Window(id), _) => input::perform(id, action, &authorized).map(|()| "input"),
         (GrantScope::Desktop, Some(target)) => {
@@ -391,6 +498,58 @@ fn run_action(
         pulse();
     }
     result
+}
+
+/// Background target for an action on the agent desktop: the window
+/// under the point for pointer actions, the topmost app window for
+/// keyboard actions. Runs on the agent desktop's thread.
+fn agent_target(action: &Action) -> Result<input::MessageTarget, (String, String)> {
+    match action {
+        Action::Move(x, y) | Action::Click(x, y, _) | Action::Scroll(x, y, _) => {
+            Ok(input::MessageTarget::Point(*x, *y))
+        }
+        Action::Drag(x1, y1, _, _) => Ok(input::MessageTarget::Point(*x1, *y1)),
+        Action::Text(_) | Action::Key(_) => input::windows()
+            .into_iter()
+            .next()
+            .map(|w| input::MessageTarget::Window(w.id))
+            .ok_or_else(|| {
+                (
+                    "INPUT_FAILED".to_string(),
+                    "no app window on the agent desktop to type into: launch_app first".to_string(),
+                )
+            }),
+    }
+}
+
+/// `{"active": "user"|"agent", "available": [...], "shown": bool}`.
+fn desktop_state() -> Value {
+    json!({
+        "active": if crate::agentdesk::active() { "agent" } else { "user" },
+        "available": ["user", "agent"],
+        "shown": crate::agentdesk::shown(),
+    })
+}
+
+/// `launch_app` arguments: `app` plus optional string `args`.
+fn parse_launch(args: &Value) -> Result<(String, Vec<String>), String> {
+    let app = str_arg(args, "app")?.trim().to_string();
+    if app.is_empty() {
+        return Err(String::from("empty `app`"));
+    }
+    let list = match args.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or("`args` must be strings")
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(String::from("`args` must be an array of strings")),
+    };
+    Ok((app, list))
 }
 
 /// Screen point the agent cursor glides to before `action`, if any.
@@ -774,6 +933,17 @@ fn desktop_schema() -> Value {
     })
 }
 
+fn workspace_schema() -> Value {
+    obj(
+        json!({
+            "active": {"type": "string", "enum": ["user", "agent"]},
+            "available": {"type": "array", "items": {"type": "string"}},
+            "shown": {"type": "boolean"},
+        }),
+        &["active", "available", "shown"],
+    )
+}
+
 fn cursor_schema() -> Value {
     obj(
         json!({
@@ -808,6 +978,7 @@ fn catalogue() -> Vec<Def> {
             "desktop": {"anyOf": [desktop_schema(), {"type": "null"}]},
             "remaining_seconds": {"type": ["integer", "null"]},
             "cursor": cursor_schema(),
+            "workspace": workspace_schema(),
         },
         "required": ["state", "scope"],
     });
@@ -838,6 +1009,35 @@ fn catalogue() -> Vec<Def> {
             read_only: false,
             destructive: false,
             open_world: false,
+        },
+        Def {
+            name: "use_desktop",
+            title: "Choose the desktop",
+            desc: "Pick where you work. \"user\" (default) is the user's own desktop. \"agent\" is a hidden desktop in the same session where you work out of the user's way: the user watches it in a live viewer window and their pointer, keyboard and apps stay theirs. On the agent desktop start apps with launch_app; every action is delivered in the background (UIA, posted messages), screenshot captures the agent desktop, and apps that need real mouse or keyboard input (games) do not work there. Stay on the user's desktop unless the user asked for the agent desktop or the task benefits from it. Requires active consent.",
+            input: obj(
+                json!({"desktop": {"type": "string", "enum": ["user", "agent"]}}),
+                &["desktop"],
+            ),
+            output: Some(workspace_schema()),
+            read_only: false,
+            destructive: false,
+            open_world: false,
+        },
+        Def {
+            name: "launch_app",
+            title: "Launch an app on the agent desktop",
+            desc: "Start an app on the agent desktop (use_desktop agent first) and return its windows. `app` is a full path or a name like notepad, msedge or code; `args` are passed as separate arguments. Single-instance apps already open on the user's desktop (a running browser, Office, Explorer) may open there instead: give browsers their own profile, e.g. args [\"--user-data-dir=C:\\\\Temp\\\\agent-profile\"]. Requires active consent.",
+            input: obj(
+                json!({
+                    "app": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                }),
+                &["app"],
+            ),
+            output: None,
+            read_only: false,
+            destructive: true,
+            open_world: true,
         },
         Def {
             name: "stop",
@@ -1130,6 +1330,8 @@ impl ServerHandler for PilotServer {
         let result = match request.name.as_ref() {
             "status" => self.status(),
             "set_cursor" => Self::set_cursor(&args),
+            "use_desktop" => self.use_desktop(&args),
+            "launch_app" => self.launch_app(&args).await,
             "stop" => self.stop(),
             "windows" => self.windows().await,
             "elements" => self.elements(&args).await,
@@ -1201,9 +1403,23 @@ mod tests {
             "screenshot",
             "report_bug",
             "set_cursor",
+            "use_desktop",
+            "launch_app",
         ] {
             assert!(names.contains(&n.to_string()), "missing tool {n}");
         }
+    }
+
+    #[test]
+    fn launch_arguments_are_validated() {
+        let (app, args) =
+            parse_launch(&json!({"app": " notepad ", "args": ["a b", "c"]})).expect("valid");
+        assert_eq!(app, "notepad");
+        assert_eq!(args, vec!["a b".to_string(), "c".to_string()]);
+        assert!(parse_launch(&json!({"app": ""})).is_err());
+        assert!(parse_launch(&json!({"app": "x", "args": "nope"})).is_err());
+        assert!(parse_launch(&json!({"app": "x", "args": [1]})).is_err());
+        assert!(parse_launch(&json!({})).is_err());
     }
 
     #[test]

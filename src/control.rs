@@ -321,6 +321,7 @@ fn teardown(shared: &Shared, mode: Mode) {
     }
     indicator_destroy();
     crate::cursor::shutdown();
+    crate::agentdesk::show_user();
     webhost::destroy();
     if hotkey_owned() {
         unregister_hotkey(msg);
@@ -558,6 +559,8 @@ fn refresh_fx(sh: &Shared) {
     // Every agent owns its cursor, whoever draws the banner.
     if !armed {
         crate::cursor::hide();
+        // Never leave the user stranded on the agent desktop.
+        crate::agentdesk::show_user();
     }
     if armed
         && !FX_OWNER.get()

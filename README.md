@@ -139,6 +139,8 @@ settings surface and exits.
 | --- | --- | --- |
 | `status` | none | consent/session state plus the agent cursor's identity; never needs a grant |
 | `set_cursor` | `name`, `color`, `style` (all optional) | names and styles the agent's own cursor; needs no grant; the user's `cursor.json` pins win |
+| `use_desktop` | `desktop`: `user` or `agent` | where the agent works: your desktop (default) or the hidden agent desktop |
+| `launch_app` | `app`, `args` (optional) | starts an app on the agent desktop (`notepad`, `msedge`, a full path) and returns its windows |
 | `stop` | none | ends the armed state immediately |
 | `windows` | none | eligible windows for background targeting: `id`, title, app, client origin and size, `focused` |
 | `elements` | `window` or `x`+`y` (both optional) | numbered UI Automation tree as text (`#N Type "name" [rect] [patterns]`); no argument dumps the whole desktop. For models without vision: `windows` -> `elements` -> `click` with `element`=#N |
@@ -163,6 +165,28 @@ monitor rectangles are refused.
 (one rectangle per monitor). `remaining_seconds` is always `null`: the
 grant lasts until stopped. While no session is active, every input and
 data tool answers `isError` with a denial reason.
+
+### The agent desktop
+
+`use_desktop` with `agent` moves the agent to a **hidden desktop in your
+own session** (`WinSta0\PixPilotAgent`): it launches apps there with
+`launch_app` and works out of your way while you keep your screen,
+pointer, keyboard and apps. A **viewer window** opens on your desktop
+with a live picture of the agent desktop, the agent's cursor and its name
+tag; **Show full screen** switches your screen to the agent desktop, and
+the pink bar at its top (or Ctrl+Alt+Home) brings you back. Stopping
+consent and closing PixPilot always bring you back too. Apps launched
+there keep running when the agent disconnects, so a reconnecting agent
+finds them again.
+
+On the agent desktop every action is delivered in the background (UI
+Automation, posted messages), because Windows only sends real mouse and
+keyboard input to the desktop on screen; `screenshot` returns the agent
+desktop composed window by window. Limits: apps that need real input
+(games) do not work there, and a single-instance app that is already
+open on your desktop (a running browser, Office, Explorer) may open its
+new window on your desktop: start browsers with their own profile
+(`--user-data-dir=...`).
 
 ### Background actions
 
