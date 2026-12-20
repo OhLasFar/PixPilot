@@ -150,7 +150,13 @@ pub struct Label {
 #[must_use]
 pub fn tint_label(label: &Label, rgb: Rgb) -> Option<Pixmap> {
     let mut pm = Pixmap::new(label.width.max(1), label.height.max(1))?;
-    for (px, &cov) in pm.data_mut().chunks_exact_mut(4).zip(&label.coverage) {
+    for (px, &cov) in pm
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(&label.coverage)
+    {
         let a = u32::from(cov);
         // Premultiplied: each channel scaled by coverage; fits in u8.
         #[allow(clippy::cast_possible_truncation)]
@@ -335,7 +341,7 @@ fn pill(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
 pub fn to_bgra(rgba: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(rgba);
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
 }

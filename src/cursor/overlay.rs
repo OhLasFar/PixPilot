@@ -248,7 +248,7 @@ fn render_label(text: &str, scale: f32) -> Option<Label> {
         DeleteObject(font);
         let len = (w * h * 4) as usize;
         let bgra = std::slice::from_raw_parts(surf.bits, len);
-        let coverage = bgra.chunks_exact(4).map(|p| p[1]).collect();
+        let coverage = bgra.as_chunks::<4>().0.iter().map(|p| p[1]).collect();
         Some(Label {
             width: w,
             height: h,
