@@ -26,10 +26,41 @@ truth. A client disconnect never revokes it; **Stop** (tray, control
 window, the pink banner, the `stop` tool), **Ctrl+Alt+F10**, or quitting
 PixPilot ends it.
 
-While armed, three things are always on screen: the pink top banner
-(click = stop, right-click = move to the other corner), the tray icon in
-its hot state, and a click-through pink ring that tracks the pointer so
-you can see the "agent hand" wherever it works.
+While armed, the pink top banner (click = stop, right-click = move to
+the other corner) and the tray icon in its hot state are always on
+screen.
+
+### The agent cursor
+
+Each connected agent has **its own cursor**, separate from yours: it
+glides to every click, drag or scroll before the action lands, with a
+name tag (the MCP client's name, or whatever the agent sets with
+`set_cursor`) and a colour of its own, so several agents stay easy to
+tell apart. Your pointer stays yours: background actions never touch
+it, and full-desktop pointer actions put it back exactly where you left
+it. Three styles exist: `arrow`, `pointer` and `dot`.
+
+The cursor is excluded from screenshots and recordings, so the agent's
+own captures always show what is under it. Pin your preferences in
+`%LOCALAPPDATA%\PixPilot\cursor.json` (every field optional; a pinned
+value wins over the agent's choice):
+
+```json
+{
+  "enabled": true,
+  "style": "pointer",
+  "color": "teal",
+  "show_name": true,
+  "preserve_pointer": true,
+  "show_in_captures": false
+}
+```
+
+`color` takes `pink`, `blue`, `violet`, `green`, `orange`, `teal`,
+`red`, `yellow` or `#rrggbb`. `preserve_pointer: false` restores the
+legacy behaviour (full-desktop actions leave your pointer where they
+happened); `show_in_captures: true` keeps the cursor in captures for
+demo recordings.
 
 The agent can view **every monitor**, read and overwrite the clipboard,
 copy and paste files, move and click the mouse, drag, scroll, type text
@@ -106,11 +137,12 @@ settings surface and exits.
 
 | Tool | Parameters | Notes |
 | --- | --- | --- |
-| `status` | none | consent/session state; never needs a grant |
+| `status` | none | consent/session state plus the agent cursor's identity; never needs a grant |
+| `set_cursor` | `name`, `color`, `style` (all optional) | names and styles the agent's own cursor; needs no grant; the user's `cursor.json` pins win |
 | `stop` | none | ends the armed state immediately |
 | `windows` | none | eligible windows for background targeting: `id`, title, app, client origin and size, `focused` |
 | `elements` | `window` or `x`+`y` (both optional) | numbered UI Automation tree as text (`#N Type "name" [rect] [patterns]`); no argument dumps the whole desktop. For models without vision: `windows` -> `elements` -> `click` with `element`=#N |
-| `move_mouse` | `x`, `y` | move the pointer |
+| `move_mouse` | `x`, `y` | hover: moves the agent cursor and sends the hover to the window under the point (your pointer stays put unless `preserve_pointer` is off) |
 | `click` | `x`, `y`, `button`, `element` | `button` optional: `left` (default), `right`, `double`, `middle`; `element` clicks #N of a fresh `elements` snapshot (same scope args, expires after 30s) |
 | `drag` | `x1`, `y1`, `x2`, `y2` | press at start, drag, release at end; may cross apps and monitors |
 | `scroll` | `x`, `y`, `steps` | wheel steps, negative for down |

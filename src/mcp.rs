@@ -28,7 +28,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -69,6 +69,9 @@ impl PilotServer {
     /// dedicated thread when a UI is up (`mcp`), or on the main thread for
     /// `--headless`. Returns the process exit code.
     pub fn run(shared: Arc<Shared>) -> i32 {
+        if !shared.headless {
+            crate::cursor::enable();
+        }
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -145,7 +148,18 @@ impl PilotServer {
             "scope": "desktop",
             "desktop": input::desktop_bounds(),
             "remaining_seconds": remaining,
+            "cursor": crate::cursor::identity().to_json(),
         }))
+    }
+
+    /// `set_cursor`: the agent names and styles its own cursor. Works
+    /// without a grant (it changes nothing on the desktop); the user's
+    /// `cursor.json` pins still win.
+    fn set_cursor(args: &Value) -> CallToolResult {
+        match parse_cursor_request(args) {
+            Ok(req) => json_result(&crate::cursor::configure(req).to_json()),
+            Err(e) => error_result("INVALID_ARGUMENT", &e),
+        }
     }
 
     /// `stop`: the agent ends the session early. Always succeeds.
@@ -334,16 +348,122 @@ fn run_action(
     // The callback lets perform abort mid-drag / mid-text the instant the
     // exact captured grant is revoked, replaced or expires.
     let authorized = || grant_is_live(shared, generation);
-    match (&grant.scope, target) {
+    let cursor_at = cursor_point(&grant.scope, target.as_ref(), &action);
+    if let Some((x, y)) = cursor_at {
+        crate::cursor::glide_to(x, y);
+        if !grant_is_live(shared, generation) {
+            return Err(stale_grant());
+        }
+    }
+    let pulse = cursor_pulse(&action);
+    if let Action::Drag(_, _, x2, y2) = &action
+        && let Some((sx, sy)) = cursor_at
+    {
+        // Glide the cursor along the drag while the button is held.
+        let (dx, dy) = drag_delta(&grant.scope, target.as_ref(), (*x2, *y2), (sx, sy));
+        crate::cursor::click();
+        crate::cursor::glide_async(dx, dy);
+    }
+    // A hover on the whole desktop must not take the user's pointer:
+    // deliver it in the background to the window under the point.
+    let hover = matches!(
+        (&grant.scope, &target, &action),
+        (GrantScope::Desktop, None, Action::Move(..))
+    ) && crate::cursor::preserve_pointer();
+    let result = match (&grant.scope, target) {
         (GrantScope::Window(id), _) => input::perform(id, action, &authorized).map(|()| "input"),
         (GrantScope::Desktop, Some(target)) => {
             input::perform_message(&target, &action, &authorized)
+        }
+        (GrantScope::Desktop, None) if hover => {
+            if let Action::Move(x, y) = action {
+                input::perform_message(&input::MessageTarget::Point(x, y), &action, &authorized)
+            } else {
+                Err(String::from("unreachable hover"))
+            }
         }
         (GrantScope::Desktop, None) => {
             input::perform_desktop(action, &authorized).map(|()| "input")
         }
     }
-    .map_err(|e| ("INPUT_FAILED".to_string(), e))
+    .map_err(|e| ("INPUT_FAILED".to_string(), e));
+    if result.is_ok() {
+        pulse();
+    }
+    result
+}
+
+/// Screen point the agent cursor glides to before `action`, if any.
+/// Window-relative coordinates are mapped through the window's live
+/// client origin; element clicks already carry the element's centre.
+fn cursor_point(
+    scope: &GrantScope,
+    target: Option<&input::MessageTarget>,
+    action: &Action,
+) -> Option<(i32, i32)> {
+    let (x, y) = match action {
+        Action::Move(x, y) | Action::Click(x, y, _) | Action::Scroll(x, y, _) => (*x, *y),
+        Action::Drag(x1, y1, _, _) => (*x1, *y1),
+        Action::Text(_) | Action::Key(_) => return None,
+    };
+    let window = match (scope, target) {
+        (GrantScope::Window(id), _) | (_, Some(input::MessageTarget::Window(id))) => Some(id),
+        _ => None,
+    };
+    match window {
+        Some(id) => input::lookup(id)
+            .ok()
+            .map(|w| (w.x.saturating_add(x), w.y.saturating_add(y))),
+        None => Some((x, y)),
+    }
+}
+
+/// End of a drag in screen space, given its screen-space start.
+fn drag_delta(
+    scope: &GrantScope,
+    target: Option<&input::MessageTarget>,
+    end: (i32, i32),
+    start_screen: (i32, i32),
+) -> (i32, i32) {
+    let probe = Action::Move(end.0, end.1);
+    cursor_point(scope, target, &probe).unwrap_or(start_screen)
+}
+
+/// The feedback played once an action landed.
+fn cursor_pulse(action: &Action) -> fn() {
+    match action {
+        Action::Click(..) => crate::cursor::click,
+        Action::Text(_) | Action::Key(_) => crate::cursor::typing,
+        Action::Move(..) | Action::Drag(..) | Action::Scroll(..) => || {},
+    }
+}
+
+/// `set_cursor` arguments -> request. Unknown colours/styles are
+/// refused with the accepted values.
+fn parse_cursor_request(args: &Value) -> Result<crate::cursor::Request, String> {
+    let mut req = crate::cursor::Request::default();
+    if let Some(v) = args.get("name") {
+        let raw = v.as_str().ok_or("`name` must be a string")?;
+        req.name = Some(crate::cursor::clean_name(raw).ok_or("`name` is empty")?);
+    }
+    if let Some(v) = args.get("color") {
+        let raw = v.as_str().ok_or("`color` must be a string")?;
+        req.color = Some(crate::cursor::parse_color(raw).ok_or_else(|| {
+            let names: Vec<_> = crate::cursor::PALETTE.iter().map(|(n, _)| *n).collect();
+            format!(
+                "unknown color `{raw}`: use one of {} or #rrggbb",
+                names.join(", ")
+            )
+        })?);
+    }
+    if let Some(v) = args.get("style") {
+        let raw = v.as_str().ok_or("`style` must be a string")?;
+        req.style = Some(
+            crate::cursor::Style::parse(raw)
+                .ok_or_else(|| format!("unknown style `{raw}`: use arrow, pointer or dot"))?,
+        );
+    }
+    Ok(req)
 }
 
 /// Serialized desktop clipboard / screenshot path. The exact grant is
@@ -654,6 +774,18 @@ fn desktop_schema() -> Value {
     })
 }
 
+fn cursor_schema() -> Value {
+    obj(
+        json!({
+            "name": {"type": "string"},
+            "color": {"type": "string"},
+            "style": {"type": "string", "enum": ["arrow", "pointer", "dot"]},
+            "show_name": {"type": "boolean"},
+        }),
+        &["name", "color", "style", "show_name"],
+    )
+}
+
 /// One catalogue entry.
 struct Def {
     name: &'static str,
@@ -675,6 +807,7 @@ fn catalogue() -> Vec<Def> {
             "scope": {"type": ["string", "null"], "enum": ["desktop", null]},
             "desktop": {"anyOf": [desktop_schema(), {"type": "null"}]},
             "remaining_seconds": {"type": ["integer", "null"]},
+            "cursor": cursor_schema(),
         },
         "required": ["state", "scope"],
     });
@@ -686,6 +819,23 @@ fn catalogue() -> Vec<Def> {
             input: obj(json!({}), &[]),
             output: Some(status_out.clone()),
             read_only: true,
+            destructive: false,
+            open_world: false,
+        },
+        Def {
+            name: "set_cursor",
+            title: "Name and style your cursor",
+            desc: "The user watches your own on-screen cursor (never their pointer) glide to each action, with a name tag. Call this once at the start with your agent name so the user knows which agent is working; optionally pick `color` and `style`. The user's own pinned preferences win. Needs no consent.",
+            input: obj(
+                json!({
+                    "name": {"type": "string", "maxLength": 24, "description": "Name tag shown next to your cursor, e.g. your product or task name."},
+                    "color": {"type": "string", "description": "pink, blue, violet, green, orange, teal, red, yellow or #rrggbb."},
+                    "style": {"type": "string", "enum": ["arrow", "pointer", "dot"]},
+                }),
+                &[],
+            ),
+            output: Some(cursor_schema()),
+            read_only: false,
             destructive: false,
             open_world: false,
         },
@@ -974,8 +1124,12 @@ impl ServerHandler for PilotServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = Value::Object(request.arguments.unwrap_or_default());
+        if let Some(info) = context.peer.peer_info() {
+            crate::cursor::adopt_client(&info.client_info.name);
+        }
         let result = match request.name.as_ref() {
             "status" => self.status(),
+            "set_cursor" => Self::set_cursor(&args),
             "stop" => self.stop(),
             "windows" => self.windows().await,
             "elements" => self.elements(&args).await,
@@ -1046,9 +1200,45 @@ mod tests {
             "clipboard_files",
             "screenshot",
             "report_bug",
+            "set_cursor",
         ] {
             assert!(names.contains(&n.to_string()), "missing tool {n}");
         }
+    }
+
+    #[test]
+    fn cursor_requests_are_validated() {
+        let ok = parse_cursor_request(&json!({"name": " Scout ", "color": "teal", "style": "dot"}))
+            .expect("valid");
+        assert_eq!(ok.name.as_deref(), Some("Scout"));
+        assert_eq!(ok.style, Some(crate::cursor::Style::Dot));
+        assert!(parse_cursor_request(&json!({})).is_ok_and(|r| r.name.is_none()));
+        assert!(parse_cursor_request(&json!({"color": "mauve"})).is_err());
+        assert!(parse_cursor_request(&json!({"style": "blob"})).is_err());
+        assert!(parse_cursor_request(&json!({"name": "  "})).is_err());
+        assert!(parse_cursor_request(&json!({"name": 3})).is_err());
+    }
+
+    #[test]
+    fn keyboard_actions_never_move_the_cursor() {
+        let scope = GrantScope::Desktop;
+        assert_eq!(cursor_point(&scope, None, &Action::Text("hi".into())), None);
+        assert_eq!(
+            cursor_point(&scope, None, &Action::Key("enter".into())),
+            None
+        );
+        assert_eq!(
+            cursor_point(&scope, None, &Action::Click(-40, 900, "left".into())),
+            Some((-40, 900))
+        );
+        assert_eq!(
+            cursor_point(
+                &scope,
+                Some(&input::MessageTarget::Point(5, 6)),
+                &Action::Drag(5, 6, 9, 9)
+            ),
+            Some((5, 6))
+        );
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! - the tray icon (resident mode): toggle agent control, open the
 //!   settings surface, quit.
 //! - the always-on-top banner: click to stop, right-click to move.
-//! - the agent cursor ring: a pink ring tracking the pointer so the user
-//!   sees the "agent hand" wherever it works.
+//! - the agent cursor (`crate::cursor`, `mcp` children only): the
+//!   agent's own pointer with its name tag, gliding to every action
+//!   while the user's pointer stays theirs; hidden when consent ends.
 //! - the Ctrl+Alt+F10 global emergency stop.
 //!
 //! Consent is a single Desktop grant in `session.json`, armed from the
@@ -59,7 +60,6 @@ const INDICATOR_CLASS: &str = "PixPilotIndicator";
 const HOTKEY_ID: i32 = 1;
 /// Timers on the message window.
 const TIMER_POLL: usize = 1;
-const TIMER_CURSOR: usize = 2;
 /// Request files a sibling process drops into `session_dir()`: a second
 /// `PixPilot.exe` writes `ui.request` to surface settings, `PixPilot.exe
 /// quit` writes `quit.request`. [`poll_tick`] consumes them; window
@@ -75,7 +75,7 @@ const RESIDENT_MUTEX: &str = "Local\\PixPilotResident";
 /// Whoever successfully registers Ctrl+Alt+F10 marks this: consent is
 /// only meaningful while some PixPilot holds the emergency stop.
 const HOTKEY_MUTEX: &str = "Local\\PixPilotHotkey";
-/// The process drawing the banner + cursor ring (only one at a time).
+/// The process drawing the banner (only one at a time).
 const FX_MUTEX: &str = "Local\\PixPilotFx";
 
 /// How this process should surface the UI.
@@ -96,7 +96,7 @@ thread_local! {
     static FRENCH: Cell<bool> = const { Cell::new(false) };
     /// Banner side: -1 left, 1 right.
     static INDICATOR_SIDE: Cell<i32> = const { Cell::new(1) };
-    /// This process owns the banner + cursor ring.
+    /// This process owns the banner.
     static FX_OWNER: Cell<bool> = const { Cell::new(false) };
     /// Handles of the three named mutexes this process may hold.
     static MUTEXES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
@@ -112,7 +112,7 @@ thread_local! {
         const { RefCell::new(None) };
     /// This process registered Ctrl+Alt+F10.
     static HOTKEY_OWNED: Cell<bool> = const { Cell::new(false) };
-    /// The FX mutex handle, when this process draws banner + cursor.
+    /// The FX mutex handle, when this process draws the banner.
     static FX_MUTEX_H: Cell<isize> = const { Cell::new(0) };
     /// Last armed state pushed into the tray visuals.
     static TRAY_ARMED: Cell<Option<bool>> = const { Cell::new(None) };
@@ -320,7 +320,7 @@ fn teardown(shared: &Shared, mode: Mode) {
         revoke(shared);
     }
     indicator_destroy();
-    crate::fx::cursor_destroy();
+    crate::cursor::shutdown();
     webhost::destroy();
     if hotkey_owned() {
         unregister_hotkey(msg);
@@ -332,7 +332,6 @@ fn teardown(shared: &Shared, mode: Mode) {
         // SAFETY: our own window on the UI thread.
         unsafe {
             let _ = KillTimer(msg as HWND, TIMER_POLL);
-            let _ = KillTimer(msg as HWND, TIMER_CURSOR);
             let _ = windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(msg as HWND);
         }
     }
@@ -474,7 +473,6 @@ fn start_timers(msg: isize) {
     // SAFETY: timers on our own window.
     unsafe {
         let _ = SetTimer(msg as HWND, TIMER_POLL, 400, None);
-        let _ = SetTimer(msg as HWND, TIMER_CURSOR, 16, None);
     }
 }
 
@@ -498,11 +496,7 @@ unsafe extern "system" fn msg_proc(
                 0
             }
             WM_TIMER => {
-                if wparam == TIMER_CURSOR {
-                    crate::fx::cursor_follow();
-                } else {
-                    poll_tick();
-                }
+                poll_tick();
                 0
             }
             webhost::WM_APP_EVENT => {
@@ -550,9 +544,9 @@ fn on_app() {
     post_state();
 }
 
-// ---- banner + cursor ring (the FX surfaces) -------------------------------
+// ---- banner (the FX surface) + agent cursor visibility -----------------------
 
-/// Show the banner and the agent cursor ring while the session file is
+/// Show the banner while the session file is
 /// armed. Exactly one process draws them (FX_MUTEX); when no PixPilot
 /// holds it we try to take it.
 fn refresh_fx(sh: &Shared) {
@@ -561,6 +555,10 @@ fn refresh_fx(sh: &Shared) {
         SetWindowPos, ShowWindow,
     };
     let armed = current_grant(sh).is_some();
+    // Every agent owns its cursor, whoever draws the banner.
+    if !armed {
+        crate::cursor::hide();
+    }
     if armed
         && !FX_OWNER.get()
         && let Some(h) = take_mutex(FX_MUTEX)
@@ -592,8 +590,6 @@ fn refresh_fx(sh: &Shared) {
                 );
             }
         }
-        let msg = sh.hwnd.load(Ordering::SeqCst);
-        crate::fx::cursor_show(true, msg);
     } else {
         let ind = INDICATOR.get();
         if ind != 0 {
@@ -602,7 +598,6 @@ fn refresh_fx(sh: &Shared) {
                 ShowWindow(ind as HWND, SW_HIDE);
             }
         }
-        crate::fx::cursor_show(false, 0);
     }
 }
 
