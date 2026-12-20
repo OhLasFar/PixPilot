@@ -78,7 +78,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 mod desktop;
+mod postmsg;
+mod uia;
 pub use desktop::{desktop_bounds, perform_desktop, validate_desktop_key};
+pub use postmsg::{Target as MessageTarget, perform as perform_message};
 
 /// Maximum UTF-16 code units accepted by [`Action::Text`].
 const MAX_TEXT_UNITS: usize = 512;
@@ -119,10 +122,17 @@ pub struct Window {
     pub title: String,
     /// Full path of the executable that owns the window.
     pub app: String,
+    /// Client area left edge in virtual-desktop screen pixels.
+    pub x: i32,
+    /// Client area top edge in virtual-desktop screen pixels.
+    pub y: i32,
     /// Client area width in physical pixels.
     pub width: i32,
     /// Client area height in physical pixels.
     pub height: i32,
+    /// `true` while the window (or one of its descendants) holds the
+    /// foreground. Background-targeted actions work without it.
+    pub focused: bool,
 }
 
 /// One guarded input action against an authorized window.
@@ -364,12 +374,16 @@ fn revalidate(ident: &Identity) -> Result<Window, String> {
         return Err(String::from("window identity mismatch (reused handle)"));
     }
     let (width, height) = client_size(ident.hwnd);
+    let (x, y) = client_origin(ident.hwnd);
     Ok(Window {
         id: encode_id(ident.hwnd, pid, proc.created, &class),
         title: window_text(ident.hwnd),
         app: proc.image,
+        x,
+        y,
         width,
         height,
+        focused: foreground_is(ident.hwnd),
     })
 }
 
@@ -401,12 +415,16 @@ fn describe_window(hwnd: HWND) -> Option<Window> {
     let proc = query_process(pid)?;
     let class = class_name(hwnd);
     let (width, height) = client_size(hwnd);
+    let (x, y) = client_origin(hwnd);
     Some(Window {
         id: encode_id(hwnd, pid, proc.created, &class),
         title: window_text(hwnd),
         app: proc.image,
+        x,
+        y,
         width,
         height,
+        focused: foreground_is(hwnd),
     })
 }
 
@@ -869,6 +887,21 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
             (0, 0)
         } else {
             (rc.right - rc.left, rc.bottom - rc.top)
+        }
+    }
+}
+
+/// Screen position of the client area's top-left corner, or (0, 0)
+/// when the mapping fails; callers only use it for reporting.
+#[allow(unsafe_code)]
+fn client_origin(hwnd: HWND) -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    // SAFETY: `pt` is a valid in/out pointer to a POINT we own.
+    unsafe {
+        if ClientToScreen(hwnd, &raw mut pt) == 0 {
+            (0, 0)
+        } else {
+            (pt.x, pt.y)
         }
     }
 }

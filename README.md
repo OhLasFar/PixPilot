@@ -90,6 +90,7 @@ pwsh scripts/mcp_smoke.ps1   # after cargo build --release
 | --- | --- | --- |
 | `status` | none | consent/session state; never needs a grant |
 | `stop` | none | ends the armed state immediately |
+| `windows` | none | eligible windows for background targeting: `id`, title, app, client origin and size, `focused` |
 | `move_mouse` | `x`, `y` | move the pointer |
 | `click` | `x`, `y`, `button` | `button` optional: `left` (default), `right`, `double`, `middle` |
 | `drag` | `x1`, `y1`, `x2`, `y2` | press at start, drag, release at end; may cross apps and monitors |
@@ -111,6 +112,21 @@ monitor rectangles are refused.
 (one rectangle per monitor). `remaining_seconds` is always `null`: the
 grant lasts until stopped. While no session is active, every input and
 data tool answers `isError` with a denial reason.
+
+### Background actions
+
+The action tools also take a `window` parameter (an `id` from
+`windows`; `x`/`y` then mean client-area pixels) or `background: true`
+(the pointer actions resolve the window under their point). Background
+actions never move the real cursor and never steal focus: clicks try a
+UI Automation `Invoke`/`Toggle` first and otherwise post `WM_*` messages
+into the target's queue. The result's `backend` field reports what ran:
+`uia`, `message` or `input` (synthesized events).
+
+Caveats of background delivery: applications choose whether to honor
+posted messages (Chromium-family windows and games often ignore them),
+UIPI still filters messages into elevated apps, and success means
+"posted", not "the app reacted" - verify with a screenshot.
 
 ## Limitations
 
