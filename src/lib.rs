@@ -8,8 +8,9 @@
 //! - [`control`]: the tray-resident consent shell (the only place a
 //!   session can be armed), the on-demand `WebView2` control window, the
 //!   always-on-top activity banner and the Ctrl+Alt+F10 emergency stop.
-//! - [`fx`]: the painted tray icons and the click-through agent cursor
-//!   ring that tracks the pointer while control is armed.
+//! - [`fx`]: the painted tray icons.
+//! - [`cursor`]: the agent's own on-screen cursor (name tag, colour,
+//!   style) that glides to each action; the user's pointer stays theirs.
 //! - [`webhost`]: the local `WebView2` host, adapted from the `PixTray`
 //!   `webhost.rs` (GPL-3.0-or-later).
 //! - [`mcp`]: the rmcp stdio server exposing the input tools.
@@ -17,6 +18,7 @@
 //! - [`desktop_data`]: clipboard and screenshot access guarded by a
 //!   whole-desktop grant.
 
+pub mod cursor;
 pub mod session;
 pub mod state;
 

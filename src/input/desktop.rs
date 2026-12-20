@@ -50,7 +50,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_SEPARATOR, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GW_OWNER, GetAncestor, GetForegroundWindow, GetWindow, WHEEL_DELTA, WindowFromPoint,
+    GA_ROOT, GW_OWNER, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindow, WHEEL_DELTA,
+    WindowFromPoint,
 };
 
 use super::{
@@ -164,8 +165,37 @@ fn move_pointer(x: i32, y: i32, authorized: &dyn Fn() -> bool) -> Result<(), Str
     send_inputs(&mut [abs_move_input(pt)])
 }
 
+/// The user's pointer, captured before a full-desktop pointer action
+/// and put back right after it (the agent shows its own cursor), unless
+/// the user turned `preserve_pointer` off in `cursor.json`.
+struct PointerHome(Option<POINT>);
+
+impl PointerHome {
+    fn capture() -> Self {
+        if !crate::cursor::preserve_pointer() {
+            return Self(None);
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: `pt` is a valid out pointer for the call.
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetCursorPos(&raw mut pt) } != 0;
+        Self(ok.then_some(pt))
+    }
+}
+
+impl Drop for PointerHome {
+    fn drop(&mut self) {
+        if let Some(pt) = self.0.take() {
+            let _ = send_inputs(&mut [abs_move_input(pt)]);
+        }
+    }
+}
+
 fn click(x: i32, y: i32, button: &str, authorized: &dyn Fn() -> bool) -> Result<(), String> {
     let (down, up, double) = desktop_button_inputs(button)?;
+    // Declared before the guard: the button is released first, then
+    // the pointer goes home.
+    let _home = PointerHome::capture();
     let mut guard = DesktopGuard::begin(authorized, true, false, ACTION_BUDGET)?;
     for index in 0..=u8::from(double) {
         if index != 0 {
@@ -182,6 +212,7 @@ fn click(x: i32, y: i32, button: &str, authorized: &dyn Fn() -> bool) -> Result<
 }
 
 fn drag(x1: i32, y1: i32, x2: i32, y2: i32, authorized: &dyn Fn() -> bool) -> Result<(), String> {
+    let _home = PointerHome::capture();
     let mut guard = DesktopGuard::begin(authorized, true, false, DRAG_BUDGET)?;
     let start = consent_free_point(x1, y1)?;
     // The drop point is validated before the button ever goes down.
@@ -210,6 +241,7 @@ fn drag(x1: i32, y1: i32, x2: i32, y2: i32, authorized: &dyn Fn() -> bool) -> Re
 
 fn scroll(x: i32, y: i32, detents: i32, authorized: &dyn Fn() -> bool) -> Result<(), String> {
     let chunks = scroll_chunks(detents)?;
+    let _home = PointerHome::capture();
     let guard = DesktopGuard::begin(authorized, true, false, ACTION_BUDGET)?;
     let pt = consent_free_point(x, y)?;
     send_inputs(&mut [abs_move_input(pt)])?;
