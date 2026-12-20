@@ -2,8 +2,10 @@
 //!
 //! Modes:
 //! - `PixPilot.exe` (double-click): a tray-resident icon, single
-//!   instance. The control window (setup + agent-control toggle) opens
-//!   from the tray menu or a double click; closing it never quits.
+//!   instance. The settings surface (agent-control toggle + state)
+//!   opens from the tray menu or a double click: `PixTray`'s Extensions
+//!   page when `PixTray` is installed, `PixPilot`'s own control window
+//!   otherwise; closing it never quits.
 //! - `PixPilot.exe mcp`: launched by an MCP client. Serves the real MCP
 //!   on stdio plus the banner / cursor-ring / Ctrl+Alt+F10 sidecar in the
 //!   same process. It never opens the control window (issue #1): consent
@@ -11,8 +13,14 @@
 //!   disconnect exits this process but never revokes the user's grant.
 //! - `PixPilot.exe mcp --headless`: real MCP on stdio for CI, with no UI
 //!   and therefore no way to ever grant input.
+//! - `PixPilot.exe arm | stop | state | quit`: the one-shot control
+//!   contract for a local UI (`PixTray`'s Extensions page). `arm` grants
+//!   consent only while an interactive `PixPilot` holds the emergency
+//!   stop; `stop` revokes; `state` prints one JSON line; `quit` asks
+//!   the resident to exit.
 //!
-//! stdout is reserved for the MCP protocol; diagnostics go to stderr.
+//! stdout is reserved for the MCP protocol and `state`; diagnostics go
+//! to stderr.
 
 // A GUI app: no console window on double-click; stdio pipes still work
 // when an MCP client launches `PixPilot.exe mcp`.
@@ -49,8 +57,14 @@ fn run() -> i32 {
             pixpilot::control::run(&shared, pixpilot::control::Mode::Agent)
         }
         ["mcp", "--headless"] => pixpilot::mcp::PilotServer::run(Shared::new(true, true)),
+        // Control contract for PixTray and any local UI: no window
+        // handles needed, just the session file and named mutexes.
+        ["arm"] => pixpilot::control::arm_cli(),
+        ["stop"] => pixpilot::control::stop_cli(),
+        ["state"] => pixpilot::control::state_cli(),
+        ["quit"] => pixpilot::control::quit_cli(),
         _ => {
-            eprintln!("usage: PixPilot.exe [mcp [--headless]]");
+            eprintln!("usage: PixPilot.exe [mcp [--headless] | arm | stop | state | quit]");
             2
         }
     }

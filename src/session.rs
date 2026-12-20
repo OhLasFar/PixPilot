@@ -84,6 +84,15 @@ enum Disk {
     Revoked,
 }
 
+/// The shared profile directory: `session.json` plus the `*.request`
+/// control files a sibling process drops for the resident.
+#[must_use]
+pub fn session_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("PixPilot")
+}
+
 /// Authorization state shared through the `session.json` file between
 /// every `PixPilot` process (resident tray, `mcp` children, tests).
 ///
@@ -101,10 +110,7 @@ impl SessionManager {
     /// The shared manager on the user's profile session file.
     #[must_use]
     pub fn new() -> Self {
-        let dir = std::env::var_os("LOCALAPPDATA")
-            .map_or_else(std::env::temp_dir, PathBuf::from)
-            .join("PixPilot");
-        Self::at(dir.join("session.json"))
+        Self::at(session_dir().join("session.json"))
     }
 
     /// A manager on an explicit file (tests, isolated profiles).

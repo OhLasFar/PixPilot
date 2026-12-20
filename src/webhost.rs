@@ -45,11 +45,11 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, IDC_ARROW, LoadCursorW, MINMAXINFO, MSG, PostMessageW, RegisterClassExW,
-    SW_MAXIMIZE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_KILLFOCUS, WM_MOVE, WM_SETFOCUS, WM_SIZE, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    GetMessageW, IDC_ARROW, LoadCursorW, LoadIconW, MINMAXINFO, MSG, PostMessageW,
+    RegisterClassExW, SW_MAXIMIZE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_HOTKEY, WM_KILLFOCUS, WM_MOVE, WM_SETFOCUS, WM_SIZE,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 
@@ -283,6 +283,9 @@ fn create_window(spec: &Spec) -> Option<HWND> {
             hInstance: hinst.into(),
             lpszClassName: PCWSTR(class.as_ptr()),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            // The exe's icon (resource 1), also in the taskbar.
+            hIcon: LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1)))
+                .unwrap_or_default(),
             // Page background: no white flash before the first paint.
             hbrBackground: windows::Win32::Graphics::Gdi::CreateSolidBrush(
                 windows::Win32::Foundation::COLORREF(if light { 0x00f7_f3f6 } else { 0x000b_0809 }),
