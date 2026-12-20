@@ -202,6 +202,11 @@ impl Drop for Surface {
     }
 }
 
+/// Name-tag label for other surfaces (the agent desktop viewer).
+pub fn label(text: &str, scale: f32) -> Option<Label> {
+    render_label(text, scale)
+}
+
 /// Grayscale coverage of `text` at `scale`, rendered by GDI (tiny-skia
 /// has no text): white antialiased glyphs on black, green channel kept.
 fn render_label(text: &str, scale: f32) -> Option<Label> {

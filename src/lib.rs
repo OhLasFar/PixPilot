@@ -11,6 +11,9 @@
 //! - [`fx`]: the painted tray icons.
 //! - [`cursor`]: the agent's own on-screen cursor (name tag, colour,
 //!   style) that glides to each action; the user's pointer stays theirs.
+//! - [`agentdesk`]: the hidden agent desktop (`WinSta0\PixPilotAgent`)
+//!   where an agent can work out of the user's way; [`viewer`] shows it
+//!   live and [`returnbar`] brings the user home from full screen.
 //! - [`webhost`]: the local `WebView2` host, adapted from the `PixTray`
 //!   `webhost.rs` (GPL-3.0-or-later).
 //! - [`mcp`]: the rmcp stdio server exposing the input tools.
@@ -23,6 +26,8 @@ pub mod session;
 pub mod state;
 
 #[cfg(target_os = "windows")]
+pub mod agentdesk;
+#[cfg(target_os = "windows")]
 pub mod control;
 #[cfg(target_os = "windows")]
 pub mod desktop_data;
@@ -34,6 +39,10 @@ pub mod input;
 pub mod mcp;
 #[cfg(target_os = "windows")]
 pub mod report;
+#[cfg(target_os = "windows")]
+pub mod returnbar;
+#[cfg(target_os = "windows")]
+pub mod viewer;
 #[cfg(target_os = "windows")]
 pub mod webhost;
 

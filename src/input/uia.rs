@@ -205,13 +205,15 @@ fn invoke_at(
         // content without a per-node window): climb until an ancestor
         // carries one before the top-level window check.
         let mut found_root: HWND = std::ptr::null_mut();
+        let mut inner: HWND = std::ptr::null_mut();
         {
             let mut cur = hit.clone();
             for _ in 0..HANDLE_CLIMB {
                 if let Ok(native) = cur.CurrentNativeWindowHandle()
                     && !native.0.is_null()
                 {
-                    found_root = GetAncestor(native.0 as HWND, GA_ROOT);
+                    inner = native.0 as HWND;
+                    found_root = GetAncestor(inner, GA_ROOT);
                     break;
                 }
                 cur = match walker.GetParentElement(&cur) {
@@ -224,8 +226,21 @@ fn invoke_at(
             return Ok(false);
         }
 
+        // On the hidden agent desktop a container's legacy default action
+        // "succeeds" without doing anything and nothing on screen shows
+        // it: stay inside the hit control's own window there, so a
+        // control without a pattern falls back to posted messages (which
+        // also give it the keyboard focus).
+        let same_window_only = crate::agentdesk::active();
         let mut cur = hit;
         for _ in 0..CLIMB {
+            if same_window_only
+                && let Ok(native) = cur.CurrentNativeWindowHandle()
+                && !native.0.is_null()
+                && !std::ptr::eq(native.0 as HWND, inner)
+            {
+                break;
+            }
             if let Ok(pattern) = cur
                 .GetCurrentPattern(UIA_InvokePatternId)
                 .and_then(|unknown| unknown.cast::<IUIAutomationInvokePattern>())
@@ -247,9 +262,13 @@ fn invoke_at(
                 pattern.Select()?;
                 return Ok(true);
             }
-            if let Ok(pattern) = cur
-                .GetCurrentPattern(UIA_LegacyIAccessiblePatternId)
-                .and_then(|unknown| unknown.cast::<IUIAutomationLegacyIAccessiblePattern>())
+            // The legacy MSAA default action answers S_OK on plain Win32
+            // edits and custom controls without doing anything; on the
+            // agent desktop the posted click is the reliable path.
+            if !same_window_only
+                && let Ok(pattern) = cur
+                    .GetCurrentPattern(UIA_LegacyIAccessiblePatternId)
+                    .and_then(|unknown| unknown.cast::<IUIAutomationLegacyIAccessiblePattern>())
             {
                 pattern.DoDefaultAction()?;
                 return Ok(true);
