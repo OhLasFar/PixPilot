@@ -217,7 +217,7 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
         }
         if let Ok(t) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
             pats.push(
-                match t.CurrentToggleState().map(|s| s.0).unwrap_or(0) {
+                match t.CurrentToggleState().map_or(0, |s| s.0) {
                     1 => "toggle:on",
                     2 => "toggle:~",
                     _ => "toggle:off",
