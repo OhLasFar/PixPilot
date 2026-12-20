@@ -373,10 +373,7 @@ unsafe fn scope_root(
                     &top.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
                     60,
                 );
-                let hwnd = top
-                    .CurrentNativeWindowHandle()
-                    .map(|h| h.0 as isize)
-                    .unwrap_or(0);
+                let hwnd = top.CurrentNativeWindowHandle().map_or(0, |h| h.0 as isize);
                 Ok((top, format!("point {x},{y} -> window \"{name}\""), hwnd))
             }
             ElementRoot::Screen => Ok((
