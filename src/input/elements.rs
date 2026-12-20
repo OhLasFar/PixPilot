@@ -15,32 +15,36 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationScrollItemPattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, UIA_AppBarControlTypeId,
-    UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CalendarControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Children, TreeScope_Element,
+    UIA_AppBarControlTypeId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CONTROLTYPE_ID, UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
     UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
     UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId, UIA_SelectionItemPatternId,
     UIA_SemanticZoomControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
     UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
     UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UIA_WindowControlTypeId,
 };
 
-use super::{MessageTarget, client_origin, resolve, uia};
+use super::{MessageTarget, resolve, uia};
 
 /// `element` indexes expire fast: the tree shifts under the agent.
 const SNAP_TTL: Duration = Duration::from_secs(30);
-/// Hard caps keep a heavy tree (a browser page) a quick bounded answer.
-const MAX_ITEMS: usize = 400;
-const MAX_DEPTH: usize = 10;
-const MAX_TIME: Duration = Duration::from_secs(2);
+/// Hard caps keep a heavy tree (a browser page) a bounded answer.
+const MAX_ITEMS: usize = 600;
+/// Browsers nest a dozen containers before the first real control.
+const MAX_DEPTH: usize = 12;
+const MAX_TIME: Duration = Duration::from_secs(4);
 
 /// What `elements` dumps: one window's tree, the tree of the window
 /// under a screen point, or the whole desktop.
@@ -64,8 +68,12 @@ pub fn key(window: Option<&str>, x: Option<i64>, y: Option<i64>) -> String {
     }
 }
 
-/// One numbered line: a screen-space centre for a later `click`.
+/// One numbered line: the child-index path from the scope's root
+/// element plus the centre at dump time. `click` re-walks the path so
+/// an occluded or re-laid-out control still activates (issue #15) -
+/// COM elements are `!Send` and cannot live in the snapshot.
 struct SnapItem {
+    path: Box<[i32]>,
     cx: i32,
     cy: i32,
 }
@@ -74,8 +82,11 @@ struct SnapItem {
 /// against it for the same scope only.
 struct Snapshot {
     key: String,
-    /// `true` when `key` is a `window` id (centres re-base to client).
+    /// `true` when `key` is a `window` id (its id stays the target).
     window: bool,
+    /// HWND the dump's root element was built from, `null` when the
+    /// scope root is the desktop itself (screen dumps).
+    root_hwnd: isize,
     items: Vec<SnapItem>,
     at: Instant,
 }
@@ -92,44 +103,52 @@ static SNAP: Mutex<Option<Snapshot>> = Mutex::new(None);
 pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
     let uia = uia::automation().map_err(|e| e.to_string())?;
     let start = Instant::now();
-    let (top, scope) = unsafe { scope_root(&uia, root)? };
-    let walker = unsafe { uia.ControlViewWalker() }.map_err(|e| e.to_string())?;
+    let (top, scope, root_hwnd) = unsafe { scope_root(&uia, root)? };
+    let (cond, req) = unsafe { cache_request(&uia)? };
 
     let mut out = vec![format!(
         "scope: {scope} - click a #N via `click` + `element` while fresh ({}s)",
         SNAP_TTL.as_secs()
     )];
     let mut items: Vec<SnapItem> = Vec::new();
-    let mut stack = vec![(top, 0usize)];
+    let mut stack = vec![(top, 0usize, Vec::new())];
     let mut note = String::new();
-    while let Some((el, depth)) = stack.pop() {
+    while let Some((el, depth, path)) = stack.pop() {
         if items.len() >= MAX_ITEMS {
             note = format!("truncated: stopped at {MAX_ITEMS} elements");
             break;
         }
         if start.elapsed() > MAX_TIME {
-            note = String::from("truncated: 2s budget spent (UIA tree too slow)");
+            note = String::from("truncated: time budget spent (UIA tree too slow)");
             break;
         }
-        // Children first so a disabled/offscreen parent still reveals
-        // usable content, then decide whether the element itself prints.
-        let mut kids = Vec::new();
-        if depth < MAX_DEPTH {
-            let mut next = unsafe { walker.GetFirstChildElement(&el) }.ok();
-            while let Some(kid) = next {
-                next = unsafe { walker.GetNextSiblingElement(&kid) }.ok();
-                kids.push(kid);
+        // Children in one cached `FindAll` per parent: walker calls cost
+        // a cross-process round-trip each (issue #16) and, unlike a
+        // single `FindAll(Subtree)`, a query issued on a child reaches
+        // into hosted UIA fragments (Chromium's render widget).
+        if depth < MAX_DEPTH
+            && let Ok(kids) = unsafe { el.FindAllBuildCache(TreeScope_Children, &cond, &req) }
+        {
+            let n = unsafe { kids.Length() }.unwrap_or(0);
+            let mut v = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(256));
+            for i in 0..n {
+                if let Ok(kid) = unsafe { kids.GetElement(i) } {
+                    v.push((kid, i));
+                }
+            }
+            for (kid, i) in v.into_iter().rev() {
+                let mut p = path.clone();
+                p.push(i);
+                stack.push((kid, depth + 1, p));
             }
         }
         if let Some(line) = unsafe { describe(&el) } {
             items.push(SnapItem {
+                path: path.into_boxed_slice(),
                 cx: line.cx,
                 cy: line.cy,
             });
             out.push(format!("#{} {}", items.len(), line.text));
-        }
-        for kid in kids.into_iter().rev() {
-            stack.push((kid, depth + 1));
         }
     }
     if !note.is_empty() {
@@ -142,14 +161,16 @@ pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Snapshot {
         key: key.to_owned(),
         window,
+        root_hwnd,
         items,
         at: Instant::now(),
     });
     Ok(out.join("\n"))
 }
 
-/// Resolve `#N` of a fresh snapshot into `click` args: the scope's
-/// target plus coordinates (client coords for a `window` scope).
+/// Resolve `#N` of a fresh snapshot into `click` args: an
+/// [`MessageTarget::Element`] carrying the child-index path plus the
+/// screen-space centre stored at dump time (the fallback click point).
 ///
 /// # Errors
 /// Readable message when the snapshot is gone, expired, belongs to
@@ -176,13 +197,62 @@ pub fn resolve_item(key: &str, index: u64) -> Result<(MessageTarget, i32, i32), 
             snap.items.len()
         ));
     };
-    let (cx, cy) = (item.cx, item.cy);
-    if snap.window {
-        let (hwnd, _w) = resolve(key)?;
-        let (ox, oy) = client_origin(hwnd);
-        Ok((MessageTarget::Window(key.to_owned()), cx - ox, cy - oy))
-    } else {
-        Ok((MessageTarget::Point(cx, cy), cx, cy))
+    let id = snap.window.then(|| key.to_owned());
+    Ok((
+        MessageTarget::Element {
+            id,
+            scope_hwnd: snap.root_hwnd,
+            path: item.path.clone(),
+        },
+        item.cx,
+        item.cy,
+    ))
+}
+
+/// The control-view condition plus a cache request carrying every
+/// property and pattern [`describe`] reads, so `FindAllBuildCache`
+/// children arrive fully populated in one call per parent.
+///
+/// # Errors
+/// Readable message when the condition or request cannot be built.
+#[allow(unsafe_code)]
+unsafe fn cache_request(
+    uia: &IUIAutomation,
+) -> Result<
+    (
+        windows::Win32::UI::Accessibility::IUIAutomationCondition,
+        windows::Win32::UI::Accessibility::IUIAutomationCacheRequest,
+    ),
+    String,
+> {
+    // SAFETY: plain COM object construction; failures abort the dump.
+    unsafe {
+        let cond = uia.ControlViewCondition().map_err(|e| e.to_string())?;
+        let req = uia.CreateCacheRequest().map_err(|e| e.to_string())?;
+        req.SetTreeScope(TreeScope_Element)
+            .map_err(|e| e.to_string())?;
+        for p in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_ValueValuePropertyId,
+        ] {
+            req.AddProperty(p).map_err(|e| e.to_string())?;
+        }
+        for p in [
+            UIA_InvokePatternId,
+            UIA_TogglePatternId,
+            UIA_SelectionItemPatternId,
+            UIA_ExpandCollapsePatternId,
+            UIA_ScrollItemPatternId,
+            UIA_ValuePatternId,
+        ] {
+            req.AddPattern(p).map_err(|e| e.to_string())?;
+        }
+        Ok((cond, req))
     }
 }
 
@@ -193,31 +263,32 @@ struct Line {
 }
 
 /// One element's printed line, `None` when it is not worth listing
-/// (disabled or fully offscreen - it cannot be clicked anyway).
+/// (disabled or fully offscreen - it cannot be clicked anyway). Reads
+/// the properties [`subtree`] cached, so no round-trip happens here.
 #[allow(unsafe_code)]
 unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
-    // SAFETY: UIA calls on a live element; every failure degrades to a
-    // default instead of failing the whole dump.
+    // SAFETY: UIA cached reads on a live element; every failure
+    // degrades to a default instead of failing the whole dump.
     unsafe {
-        if !el.CurrentIsEnabled().ok()?.as_bool() || el.CurrentIsOffscreen().ok()?.as_bool() {
+        if !el.CachedIsEnabled().ok()?.as_bool() || el.CachedIsOffscreen().ok()?.as_bool() {
             return None;
         }
-        let r = el.CurrentBoundingRectangle().ok()?;
-        let ctype = el.CurrentControlType().unwrap_or(UIA_CustomControlTypeId);
+        let r = el.CachedBoundingRectangle().ok()?;
+        let ctype = el.CachedControlType().unwrap_or(UIA_CustomControlTypeId);
         let name = clean(
-            &el.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+            &el.CachedName().map(|b| b.to_string()).unwrap_or_default(),
             80,
         );
         let mut pats = Vec::new();
         if el
-            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
             .is_ok()
         {
             pats.push("invoke".to_owned());
         }
-        if let Ok(t) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+        if let Ok(t) = el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
             pats.push(
-                match t.CurrentToggleState().map_or(0, |s| s.0) {
+                match t.CachedToggleState().map_or(0, |s| s.0) {
                     1 => "toggle:on",
                     2 => "toggle:~",
                     _ => "toggle:off",
@@ -226,19 +297,19 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
             );
         }
         if el
-            .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
             .is_ok()
         {
             pats.push("select".to_owned());
         }
         if el
-            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+            .GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
             .is_ok()
         {
             pats.push("expand".to_owned());
         }
         if el
-            .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
+            .GetCachedPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
             .is_ok()
         {
             pats.push("scroll".to_owned());
@@ -255,8 +326,8 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
             use std::fmt::Write as _;
             let _ = write!(text, " [{}]", pats.join(" "));
         }
-        if let Ok(v) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            && let Ok(val) = v.CurrentValue()
+        if let Ok(v) = el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && let Ok(val) = v.CachedValue()
         {
             use std::fmt::Write as _;
             let _ = write!(text, " = \"{}\"", clean(&val.to_string(), 60));
@@ -269,14 +340,16 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
     }
 }
 
-/// The element the dump hangs on plus its one-line scope description:
-/// a `point` root climbs to its top-level window so indexes match what
-/// `windows`/`click` see.
+/// The element the dump hangs on, its one-line scope description, and
+/// the HWND it was built from (`0` for the desktop root): `click`
+/// re-walks snapshot paths from that same root. A `point` root climbs
+/// to its top-level window so indexes match what `windows`/`click`
+/// see.
 #[allow(unsafe_code)]
 unsafe fn scope_root(
     uia: &IUIAutomation,
     root: &ElementRoot,
-) -> Result<(IUIAutomationElement, String), String> {
+) -> Result<(IUIAutomationElement, String, isize), String> {
     unsafe {
         match root {
             ElementRoot::Window(id) => {
@@ -287,6 +360,7 @@ unsafe fn scope_root(
                 Ok((
                     el,
                     format!("window \"{}\" ({})", clean(&w.title, 60), w.app),
+                    hwnd as isize,
                 ))
             }
             ElementRoot::Point(x, y) => {
@@ -299,11 +373,13 @@ unsafe fn scope_root(
                     &top.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
                     60,
                 );
-                Ok((top, format!("point {x},{y} -> window \"{name}\"")))
+                let hwnd = top.CurrentNativeWindowHandle().map_or(0, |h| h.0 as isize);
+                Ok((top, format!("point {x},{y} -> window \"{name}\""), hwnd))
             }
             ElementRoot::Screen => Ok((
                 uia.GetRootElement().map_err(|e| e.to_string())?,
                 "screen".to_owned(),
+                0,
             )),
         }
     }

@@ -63,13 +63,23 @@ const MK_RBUTTON: WPARAM = 0x0002;
 const MK_MBUTTON: WPARAM = 0x0010;
 
 /// Which window a background action targets.
-#[derive(Clone, Debug)]
 pub enum Target {
     /// A window id produced by [`super::windows`]; pointer coordinates
     /// are relative to its client area.
     Window(String),
     /// Whatever window sits under this virtual-screen point.
     Point(i32, i32),
+    /// An exact element from an `elements` snapshot: `id` is the dump's
+    /// window id when it had one (point/screen dumps leave it `None`
+    /// and the root is found through the element's native handle),
+    /// `scope_hwnd` the HWND the dump was built from (`0` = desktop
+    /// root) and `path` the child-index chain down to the element.
+    /// Pointer coordinates stay screen-space for the message fallback.
+    Element {
+        id: Option<String>,
+        scope_hwnd: isize,
+        path: Box<[i32]>,
+    },
 }
 
 /// Perform one background action against `target`.
@@ -96,7 +106,22 @@ pub fn perform(
     match action {
         Action::Click(x, y, button) => {
             let screen = resolved.screen_point(*x, *y)?;
-            if button == "left" && super::uia::activate_at(screen, resolved.root) {
+            // An `element` target activates that exact element - no
+            // hit-test at all, so nothing under or over the pointer can
+            // redirect it. A `window` target resolves the element inside
+            // that window's own tree: a screen hit-test would find
+            // whatever covers the point (including this app's armed
+            // indicator), issue #15. A `point` target keeps screen
+            // semantics.
+            let activated = button == "left"
+                && match &resolved.element {
+                    Some(el) => super::uia::activate_element(el, resolved.root),
+                    None if resolved.by_screen_point => {
+                        super::uia::activate_at(screen, resolved.root)
+                    }
+                    None => super::uia::activate_in(screen, resolved.root),
+                };
+            if activated {
                 return Ok("uia");
             }
             let pt = resolved.hit_client(screen)?;
@@ -138,6 +163,8 @@ struct Resolved {
     /// Whether the caller passed virtual-screen coordinates already
     /// (`Target::Point`) instead of `root`-client-relative ones.
     by_screen_point: bool,
+    /// The re-resolved element for `Target::Element` clicks.
+    element: Option<windows::Win32::UI::Accessibility::IUIAutomationElement>,
 }
 
 impl Resolved {
@@ -193,6 +220,7 @@ fn resolve_target(target: &Target, action: &Action) -> Result<Resolved, String> 
                 hit,
                 client,
                 by_screen_point: false,
+                element: None,
             })
         }
         Target::Point(x, y) => {
@@ -206,6 +234,48 @@ fn resolve_target(target: &Target, action: &Action) -> Result<Resolved, String> 
                 hit,
                 client,
                 by_screen_point: true,
+                element: None,
+            })
+        }
+        Target::Element {
+            id,
+            scope_hwnd,
+            path,
+        } => {
+            // Re-walk the dump's child-index path: the element itself
+            // answers whether it still exists (COM objects cannot be
+            // held across the request boundary, issue #15).
+            let el = super::uia::element_at_path(*scope_hwnd as HWND, path)
+                .ok_or_else(|| String::from("element moved or vanished; call `elements` again"))?;
+            let root = match id {
+                Some(id) => resolve(id)?.0,
+                None => super::uia::native_root(&el)
+                    .ok_or_else(|| String::from("element has no top-level window"))?,
+            };
+            eligibility(root).map_err(|e| format!("target window: {e}"))?;
+            let client = super::client_size(root);
+            // The element's live centre drives the message fallback.
+            let pt = match action {
+                Action::Click(x, y, _) | Action::Move(x, y) | Action::Scroll(x, y, _) => {
+                    POINT { x: *x, y: *y }
+                }
+                Action::Drag(x1, y1, _, _) => POINT { x: *x1, y: *y1 },
+                Action::Text(_) | Action::Key(_) => POINT { x: 0, y: 0 },
+            };
+            let hit = match action {
+                Action::Click(..) | Action::Move(..) | Action::Scroll(..) | Action::Drag(..) => {
+                    let hit = deepest_child_at(root, pt);
+                    if hit.is_null() { root } else { hit }
+                }
+                Action::Text(_) | Action::Key(_) => focus_window(root).unwrap_or(root),
+            };
+            ensure_consent_free(root, hit)?;
+            Ok(Resolved {
+                root,
+                hit,
+                client,
+                by_screen_point: true,
+                element: Some(el),
             })
         }
     }
