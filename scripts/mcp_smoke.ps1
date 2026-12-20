@@ -86,7 +86,7 @@ try {
     $r = Read-Reply 2
     Assert ($null -ne $r.result -and $null -ne $r.result.tools) 'tools/list returned no tools'
     $names = @($r.result.tools | ForEach-Object { $_.name })
-    foreach ($want in 'status', 'stop', 'move_mouse', 'click', 'drag', 'scroll', 'type_text', 'press_key',
+    foreach ($want in 'status', 'stop', 'windows', 'elements', 'move_mouse', 'click', 'drag', 'scroll', 'type_text', 'press_key',
         'clipboard_read', 'clipboard_write', 'clipboard_files', 'screenshot') {
         Assert ($names -contains $want) "tools/list missing tool '$want' (got: $($names -join ', '))"
     }

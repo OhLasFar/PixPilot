@@ -109,8 +109,9 @@ settings surface and exits.
 | `status` | none | consent/session state; never needs a grant |
 | `stop` | none | ends the armed state immediately |
 | `windows` | none | eligible windows for background targeting: `id`, title, app, client origin and size, `focused` |
+| `elements` | `window` or `x`+`y` (both optional) | numbered UI Automation tree as text (`#N Type "name" [rect] [patterns]`); no argument dumps the whole desktop. For models without vision: `windows` -> `elements` -> `click` with `element`=#N |
 | `move_mouse` | `x`, `y` | move the pointer |
-| `click` | `x`, `y`, `button` | `button` optional: `left` (default), `right`, `double`, `middle` |
+| `click` | `x`, `y`, `button`, `element` | `button` optional: `left` (default), `right`, `double`, `middle`; `element` clicks #N of a fresh `elements` snapshot (same scope args, expires after 30s) |
 | `drag` | `x1`, `y1`, `x2`, `y2` | press at start, drag, release at end; may cross apps and monitors |
 | `scroll` | `x`, `y`, `steps` | wheel steps, negative for down |
 | `type_text` | `text` | Unicode text; newlines and Tab become real key presses |
