@@ -63,8 +63,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $runs = gh run list --workflow ci.yml --commit "${{ github.sha }}" --json conclusion --jq '.[].conclusion'
-          if (-not ($runs -contains "success")) { throw "CI is not green on ${{ github.sha }} (got: $runs)" }
+          # A tag push usually lands while ci.yml is still running on the
+          # same commit: wait for those runs to conclude instead of
+          # failing fast on an empty result.
+          $deadline = (Get-Date).AddMinutes(30)
+          do {
+            $runs = gh run list --workflow ci.yml --commit "${{ github.sha }}" --json status,conclusion | ConvertFrom-Json
+            $pending = @($runs | Where-Object { $_.status -ne "completed" })
+            if ($runs.Count -gt 0 -and $pending.Count -eq 0) { break }
+            Start-Sleep -Seconds 20
+          } while ((Get-Date) -lt $deadline)
+          if (-not $runs -or $runs.Count -eq 0) { throw "no ci.yml run found for ${{ github.sha }}" }
+          if ($pending.Count -gt 0) { throw "ci.yml still running after 30 minutes on ${{ github.sha }}" }
+          $conclusions = @($runs | ForEach-Object { $_.conclusion })
+          if (-not ($conclusions -contains "success") -or ($conclusions -contains "failure")) {
+            throw "CI is not green on ${{ github.sha }} (conclusions: $conclusions)"
+          }
 
       - uses: dtolnay/rust-toolchain@stable
         with:
