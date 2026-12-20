@@ -42,6 +42,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19045
 OutputDir={#OutputDir}
 OutputBaseFilename=PixPilot-setup-v{#AppVersion}
+SetupIconFile=..\..\packaging\windows\pixpilot.ico
 UninstallDisplayIcon={app}\PixPilot.exe
 UninstallDisplayName=PixPilot
 Compression=lzma2/max

@@ -2,16 +2,21 @@
 //! sidecar UI) around a hidden message window. The same three surfaces
 //! always apply while the session file is armed:
 //! - the tray icon (resident mode): toggle agent control, open the
-//!   control window, quit.
+//!   settings surface, quit.
 //! - the always-on-top banner: click to stop, right-click to move.
 //! - the agent cursor ring: a pink ring tracking the pointer so the user
 //!   sees the "agent hand" wherever it works.
 //! - the Ctrl+Alt+F10 global emergency stop.
 //!
 //! Consent is a single Desktop grant in `session.json`, armed from the
-//! tray or the control window; it lasts until stopped and is shared with
-//! every `mcp` child process. The control window itself opens only on
-//! demand and closing it never quits the app.
+//! tray, the control window or the `PixPilot.exe arm` command (PixTray's
+//! Extensions page runs it; the emergency-hotkey check still applies).
+//! Cross-process control travels through request files in `session_dir()`
+//! plus the CLI: a hidden window cannot be found reliably across
+//! processes, so `arm`, `stop`, `state` and `quit` are the contract.
+//! It lasts until stopped and is shared with every `mcp` child process.
+//! The control window itself opens only on demand - and only when
+//! PixTray is absent - and closing it never quits the app.
 //!
 //! Page <-> host contract (`window.chrome.webview.postMessage`):
 //! - `{type:'state'}` (the page polls every second) -> [`post_state`]
@@ -39,7 +44,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
 
-use crate::session::{ActiveGrant, GrantScope};
+use crate::session::{ActiveGrant, GrantScope, SessionManager, session_dir};
 use crate::state::Shared;
 use crate::webhost;
 
@@ -55,8 +60,15 @@ const HOTKEY_ID: i32 = 1;
 /// Timers on the message window.
 const TIMER_POLL: usize = 1;
 const TIMER_CURSOR: usize = 2;
-/// Posted to a running resident's message window: open the control window.
-const WM_APP_OPEN: u32 = webhost::WM_APP_EVENT + 1;
+/// Request files a sibling process drops into `session_dir()`: a second
+/// `PixPilot.exe` writes `ui.request` to surface settings, `PixPilot.exe
+/// quit` writes `quit.request`. [`poll_tick`] consumes them; window
+/// handles cannot be found reliably across processes.
+const UI_REQUEST: &str = "ui.request";
+const QUIT_REQUEST: &str = "quit.request";
+/// Requests older than this are ignored: a stale file must not act on a
+/// freshly started resident.
+const REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A single `PixPilot.exe` resident instance per user session.
 const RESIDENT_MUTEX: &str = "Local\\PixPilotResident";
@@ -189,14 +201,8 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
     SHARED.with(|s| *s.borrow_mut() = Some(Arc::clone(shared)));
 
     if mode == Mode::Resident && take_mutex(RESIDENT_MUTEX).is_none() {
-        // A resident already runs: wake its window and exit silently.
-        if let Some(hwnd) = find_msg_window() {
-            // SAFETY: posting to a window handle is thread-safe.
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
-                let _ = PostMessageW(hwnd as HWND, WM_APP_OPEN, 0, 0);
-            }
-        }
+        // A resident already runs: ask it to surface settings and exit.
+        let _ = std::fs::write(session_dir().join(UI_REQUEST), b"");
         return 0;
     }
 
@@ -228,13 +234,78 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
     0
 }
 
-/// The running resident's hidden window, if any (second instance wake).
-fn find_msg_window() -> Option<isize> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
-    let name = wide(msg_class(Mode::Resident));
-    // SAFETY: read-only FindWindow; null parent = top-level.
-    let h = unsafe { FindWindowW(name.as_ptr(), std::ptr::null()) };
-    (!h.is_null()).then_some(h as isize)
+/// Consume a request file a sibling process dropped into `session_dir()`.
+/// `false` when absent or older than [`REQUEST_TTL`]: a stale file left
+/// behind by a crash must never act on a freshly started resident.
+fn take_request(name: &str) -> bool {
+    let path = session_dir().join(name);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= REQUEST_TTL);
+    // Remove either way: the request is consumed or stale.
+    if std::fs::remove_file(&path).is_ok() {
+        fresh
+    } else {
+        false
+    }
+}
+
+// ---- one-shot commands (`PixPilot.exe arm|stop|state|quit`) --------------
+// The control contract for PixTray and any local UI: the session file and
+// the named mutexes stay PixPilot internals behind these verbs.
+
+/// `PixPilot.exe arm`: grant desktop consent. Arming still fails closed
+/// when no interactive PixPilot holds the Ctrl+Alt+F10 emergency stop -
+/// consent with no way to stop it is refused.
+pub fn arm_cli() -> i32 {
+    if !mutex_held(HOTKEY_MUTEX) {
+        eprintln!(
+            "PixPilot: no interactive PixPilot is running; the emergency stop is not registered"
+        );
+        return 1;
+    }
+    let mut session = SessionManager::new();
+    if session.grant(&GrantScope::Desktop, None, Instant::now()) {
+        0
+    } else {
+        eprintln!("PixPilot: could not write the consent state");
+        1
+    }
+}
+
+/// `PixPilot.exe stop`: revoke consent. Idempotent and always safe.
+pub fn stop_cli() -> i32 {
+    let mut session = SessionManager::new();
+    let _ = session.revoke();
+    0
+}
+
+/// `PixPilot.exe state`: one JSON line on stdout so a local UI can read
+/// the contract without touching PixPilot internals.
+pub fn state_cli() -> i32 {
+    let session = SessionManager::new();
+    println!(
+        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"version\":\"{}\"}}",
+        mutex_held(RESIDENT_MUTEX),
+        session.authorized(Instant::now()).is_some(),
+        mutex_held(HOTKEY_MUTEX),
+        env!("CARGO_PKG_VERSION"),
+    );
+    0
+}
+
+/// `PixPilot.exe quit`: ask the resident to exit through `quit.request`
+/// (it revokes consent on the way out); with no resident running only the
+/// armed file is reset.
+pub fn quit_cli() -> i32 {
+    let mut session = SessionManager::new();
+    let _ = session.revoke();
+    if mutex_held(RESIDENT_MUTEX) {
+        let _ = std::fs::write(session_dir().join(QUIT_REQUEST), b"");
+    }
+    0
 }
 
 /// Wait, bounded, for the process quit path: the message loop ends when
@@ -360,7 +431,9 @@ fn create_msg_window(mode: Mode) -> isize {
         CreateWindowExW, HWND_MESSAGE, RegisterClassExW, WNDCLASSEXW,
     };
     let name = wide(msg_class(mode));
-    // SAFETY: standard registration + message-only window on this thread.
+    // SAFETY: standard registration + message-only window on this
+    // thread. HWND_MESSAGE keeps it out of EnumWindows entirely; every
+    // cross-process signal uses request files, not window lookup.
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WNDCLASSEXW {
@@ -436,10 +509,6 @@ unsafe extern "system" fn msg_proc(
                 on_app();
                 0
             }
-            WM_APP_OPEN => {
-                open_window();
-                0
-            }
             // Anything else, including tray_icon's internal messages.
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -450,9 +519,12 @@ unsafe extern "system" fn msg_proc(
 /// state refresh, tray event channels.
 fn poll_tick() {
     let Some(sh) = shared() else { return };
-    if sh.quit.load(Ordering::SeqCst) {
+    if sh.quit.load(Ordering::SeqCst) || take_request(QUIT_REQUEST) {
         teardown(&sh, mode_of());
         return;
+    }
+    if take_request(UI_REQUEST) {
+        open_settings();
     }
     refresh_fx(&sh);
     tray_poll(&sh);
@@ -737,7 +809,7 @@ fn tray_build() {
     use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, TrayIconBuilder};
     let toggle = CheckMenuItem::new("Agent control", true, false, None);
-    let open = MenuItem::new("Open PixPilot", true, None);
+    let open = MenuItem::new("Settings", true, None);
     let quit = MenuItem::new("Quit PixPilot", true, None);
     let menu = Menu::new();
     for item in [
@@ -783,7 +855,7 @@ fn tray_poll(sh: &Shared) {
             ..
         } = event
         {
-            open_window();
+            open_settings();
         }
     }
     for event in tray_icon::menu::MenuEvent::receiver().try_iter() {
@@ -829,13 +901,37 @@ fn on_menu(sh: &Shared, id: &tray_icon::menu::MenuId) {
         }
         post_state();
     } else if *id == open {
-        open_window();
+        open_settings();
     } else if *id == quit {
         request_quit(sh);
     }
 }
 
 // ---- control window (webview, on demand only) -----------------------------
+
+/// The installed PixTray exe, when present (per-user Inno install).
+fn pixtray_exe() -> Option<PathBuf> {
+    let exe = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)?
+        .join("Programs\\PixTray\\pixtray.exe");
+    exe.is_file().then_some(exe)
+}
+
+/// Open the settings surface: PixTray's Extensions page when PixTray is
+/// installed (PixPilot's own control window never opens then), or the
+/// control window otherwise.
+fn open_settings() {
+    if let Some(exe) = pixtray_exe() {
+        match std::process::Command::new(&exe)
+            .args(["ui", "--page", "addons"])
+            .spawn()
+        {
+            Ok(_) => return,
+            Err(e) => eprintln!("PixPilot: cannot open PixTray settings: {e}"),
+        }
+    }
+    open_window();
+}
 
 /// Open (or focus) the control window. Closing it never quits the app.
 fn open_window() {

@@ -59,9 +59,11 @@ pwsh scripts/mcp_smoke.ps1   # after cargo build --release
 
 1. Launch `PixPilot.exe` (double-click, or the Start menu entry after
    installing). A tray icon appears; nothing else opens. Right-click it
-   for the menu: **Agent control** (the toggle), **Open PixPilot**,
-   **Quit PixPilot**. Double-click opens the control window.
-2. In the control window, copy the shown MCP server entry into your
+   for the menu: **Agent control** (the toggle), **Settings**,
+   **Quit PixPilot**. Double-click opens the settings surface: PixTray's
+   Extensions page when PixTray is installed, PixPilot's own control
+   window otherwise.
+2. In the settings surface, copy the shown MCP server entry into your
    client's config. It uses the real exe path:
 
    ```json
@@ -83,6 +85,22 @@ pwsh scripts/mcp_smoke.ps1   # after cargo build --release
    the same consent.
 4. Stop any time: the banner click, the tray toggle, the control-window
    switch, the `stop` tool, or **Ctrl+Alt+F10** from anywhere.
+
+## Control contract (for PixTray or any local UI)
+
+PixPilot does not expose window handles: cross-process control is a set
+of one-shot commands plus the shared session file. PixTray's Extensions
+page drives these; anything local can too.
+
+| Command | Effect |
+| --- | --- |
+| `PixPilot.exe arm` | grant desktop consent; fails unless an interactive PixPilot holds the Ctrl+Alt+F10 emergency stop |
+| `PixPilot.exe stop` | revoke consent (idempotent) |
+| `PixPilot.exe state` | print `{"running":..,"armed":..,"hotkey":..,"version":".."}` on stdout |
+| `PixPilot.exe quit` | ask the resident to exit |
+
+A second `PixPilot.exe` launch while a resident runs asks it to open the
+settings surface and exits.
 
 ## MCP tools (stdio)
 
