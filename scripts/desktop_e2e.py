@@ -44,6 +44,7 @@ root.title("PixPilot e2e target")
 root.geometry("420x120+200+150")
 entry = tk.Entry(root, font=("Helvetica", 14))
 entry.pack(fill="x", padx=20, pady=40)
+entry.focus_set()
 def done(_event=None):
     with open(out, "w", encoding="utf-8") as f:
         f.write(entry.get())
@@ -190,6 +191,11 @@ def main():
         cy = target["y"] + target["height"] // 2
         mcp.call("click", {"x": cx, "y": cy})
         time.sleep(0.8 if MAC else 0.3)
+        if MAC:
+            # The first click on a background app only brings it to the
+            # front; the second one lands in the entry.
+            mcp.call("click", {"x": cx, "y": cy})
+            time.sleep(0.5)
         mcp.call("type_text", {"text": TYPED})
         time.sleep(0.3)
         mcp.call("press_key", {"key": "enter"})
