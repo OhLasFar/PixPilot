@@ -27,7 +27,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from linux_e2e import Mcp, fail  # noqa: E402
+from desktop_e2e import Mcp, fail  # noqa: E402
 
 LOG = os.environ.get("MOCK_LOG", "/tmp/mock_portal.log")
 
