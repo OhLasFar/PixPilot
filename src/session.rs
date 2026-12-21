@@ -176,20 +176,19 @@ impl SessionManager {
     /// two grants in the same millisecond still get distinct values
     /// (a revoke + regrant must never revive a captured grant).
     fn new_generation() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static LAST: AtomicU64 = AtomicU64::new(0);
+        static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX >> 8));
         let pid = u8::try_from(std::process::id() & 0xFF).unwrap_or(0);
         let stamp = (ms << 8) | u64::from(pid);
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Bump by 256 so the pid stays in the low bits.
-        let prev = LAST
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-                Some(stamp.max(last.saturating_add(256)))
-            })
-            .unwrap_or(0);
-        stamp.max(prev.saturating_add(256))
+        let generation = stamp.max(last.saturating_add(256));
+        *last = generation;
+        generation
     }
 
     /// Grant consent to the whole desktop, until stopped.
