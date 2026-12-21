@@ -90,8 +90,12 @@ enum Disk {
 pub fn session_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // `~/Library/Application Support`.
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library").join("Application Support"));
     // `$XDG_STATE_HOME`, else `~/.local/state`.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

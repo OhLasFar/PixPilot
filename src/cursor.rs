@@ -14,7 +14,8 @@
 //! - [`paint`]: tiny-skia frame painter (pure).
 //! - [`anim`]: the platform-neutral animation loop.
 //! - `overlay`: the click-through window and its thread (Win32 layered
-//!   window, or an X11 ARGB override-redirect window on Linux).
+//!   window, an X11 ARGB override-redirect window on Linux, or a borderless
+//!   `AppKit` window on macOS).
 
 pub mod anim;
 pub mod motion;
@@ -22,6 +23,9 @@ pub mod motion;
 mod overlay;
 #[cfg(target_os = "linux")]
 #[path = "cursor/overlay_x11.rs"]
+mod overlay;
+#[cfg(target_os = "macos")]
+#[path = "cursor/overlay_mac.rs"]
 mod overlay;
 pub mod paint;
 
@@ -199,7 +203,7 @@ pub fn resolve(client: &str, req: &Request, prefs: &Prefs) -> Identity {
 struct Inner {
     client: String,
     request: Request,
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     tx: Option<std::sync::mpsc::Sender<anim::Cmd>>,
 }
 
@@ -272,11 +276,11 @@ pub fn virtual_pose() -> Option<VirtualPose> {
 /// The tinted name-tag label for `id` at `scale` (for the viewer).
 #[must_use]
 pub fn label_pixmap(id: &Identity, scale: f32) -> Option<tiny_skia::Pixmap> {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         overlay::label(&id.name, scale).and_then(|l| paint::tint_label(&l, id.color.on()))
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
         let _ = (id, scale);
         None
@@ -292,7 +296,7 @@ fn with_inner<T>(f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
     let inner = guard.get_or_insert_with(|| Inner {
         client: String::new(),
         request: Request::default(),
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         tx: None,
     });
     Some(f(inner))
@@ -338,6 +342,13 @@ pub fn configure(req: Request) -> Identity {
     identity()
 }
 
+/// Show the latest agent cursor frame. macOS windows belong to the main
+/// thread: its control loop calls this every turn.
+#[cfg(target_os = "macos")]
+pub fn main_thread_tick(mtm: objc2::MainThreadMarker) {
+    overlay::main_thread_tick(mtm);
+}
+
 /// Run `f` (a screen capture) with the agent cursor out of the picture.
 /// Windows excludes it from captures already; X11 unmaps it briefly.
 #[cfg(target_os = "linux")]
@@ -351,7 +362,7 @@ pub fn preserve_pointer() -> bool {
     Prefs::load().preserve_pointer.unwrap_or(true)
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn look() -> anim::Look {
     let id = identity();
     anim::Look {
@@ -363,7 +374,7 @@ fn look() -> anim::Look {
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn send(cmd: anim::Cmd) {
     if !active() {
         return;
@@ -379,7 +390,7 @@ fn send(cmd: anim::Cmd) {
     });
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn push_look() {
     let running = with_inner(|i| i.tx.is_some()).unwrap_or(false);
     if running {
@@ -387,13 +398,13 @@ fn push_look() {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn push_look() {}
 
 /// Glide to a screen point and return once it has landed (bounded).
 /// Returns at once when the cursor is off.
 pub fn glide_to(x: i32, y: i32) {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         if is_virtual() {
             record(Some((x, y)), false);
@@ -408,13 +419,13 @@ pub fn glide_to(x: i32, y: i32) {
         send(anim::Cmd::Glide((x as f32, y as f32), Some(tx)));
         let _ = rx.recv_timeout(ARRIVAL_CAP);
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (x, y);
 }
 
 /// Start a glide without waiting (the drag follows its own path).
 pub fn glide_async(x: i32, y: i32) {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         if is_virtual() {
             record(Some((x, y)), false);
@@ -423,7 +434,7 @@ pub fn glide_async(x: i32, y: i32) {
         #[allow(clippy::cast_precision_loss)]
         send(anim::Cmd::Glide((x as f32, y as f32), None));
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (x, y);
 }
 
@@ -433,7 +444,7 @@ pub fn click() {
         record(None, true);
         return;
     }
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     send(anim::Cmd::Click);
 }
 
@@ -443,13 +454,13 @@ pub fn typing() {
         record(None, false);
         return;
     }
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     send(anim::Cmd::Type);
 }
 
 /// The grant ended: fade the cursor out (the thread stays for reuse).
 pub fn hide() {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         let running = with_inner(|i| i.tx.is_some()).unwrap_or(false);
         if running {
@@ -460,7 +471,7 @@ pub fn hide() {
 
 /// Stop the overlay thread (process exit).
 pub fn shutdown() {
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         let _ = with_inner(|i| {
             if let Some(tx) = i.tx.take() {

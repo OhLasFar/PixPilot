@@ -115,14 +115,36 @@ fn os_version() -> String {
     {
         windows_version()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_version()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         linux_version()
     }
 }
 
+/// "macOS 15.2 (24C101)" from `sw_vers`.
+#[cfg(target_os = "macos")]
+fn macos_version() -> String {
+    let get = |flag: &str| {
+        std::process::Command::new("/usr/bin/sw_vers")
+            .arg(flag)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    format!(
+        "macOS {} ({})",
+        get("-productVersion"),
+        get("-buildVersion")
+    )
+}
+
 /// `PRETTY_NAME` from `/etc/os-release` plus the session type.
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn linux_version() -> String {
     let name = std::fs::read_to_string("/etc/os-release")
         .ok()

@@ -1,6 +1,6 @@
 //! `PixPilot`: an optional companion to
 //! [PixTray](https://github.com/OhLasFar/pixtray) for explicitly
-//! user-authorized agent input control on Windows and Linux (X11).
+//! user-authorized agent input control on Windows, Linux (X11 and Wayland) and macOS.
 //!
 //! - [`session`]: the consent state shared through `session.json`,
 //!   disabled by default, always a whole-desktop grant until stop.
@@ -22,6 +22,8 @@
 //!   whole-desktop grant.
 
 pub mod cursor;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod raster;
 pub mod session;
 pub mod state;
 
@@ -34,9 +36,9 @@ pub mod desktop_data;
 pub mod fx;
 #[cfg(target_os = "windows")]
 pub mod input;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod mcp;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod report;
 #[cfg(target_os = "windows")]
 pub mod returnbar;
@@ -68,6 +70,30 @@ pub mod linux {
     //! Wayland desktop portals.
     pub mod portal;
     pub mod x11;
+}
+
+// macOS: CoreGraphics input, AppKit banner and cursor. See `src/macos/`.
+// The agent desktop and its viewer share the Linux stubs.
+#[cfg(target_os = "macos")]
+#[path = "linux/agentdesk.rs"]
+pub mod agentdesk;
+#[cfg(target_os = "macos")]
+#[path = "macos/control.rs"]
+pub mod control;
+#[cfg(target_os = "macos")]
+#[path = "macos/desktop_data.rs"]
+pub mod desktop_data;
+#[cfg(target_os = "macos")]
+#[path = "macos/input.rs"]
+pub mod input;
+#[cfg(target_os = "macos")]
+#[path = "linux/viewer.rs"]
+pub mod viewer;
+#[cfg(target_os = "macos")]
+pub mod macos {
+    //! `CoreGraphics` and `AppKit` plumbing for the macOS modules.
+    pub mod cg;
+    pub mod ui;
 }
 
 pub use session::{ActiveGrant, Denial, GrantScope, SessionManager};

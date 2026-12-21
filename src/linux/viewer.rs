@@ -1,4 +1,4 @@
 //! The agent desktop viewer is Windows-only for now (see `agentdesk`).
 
-/// No-op on Linux.
+/// No-op outside Windows.
 pub fn open() {}
