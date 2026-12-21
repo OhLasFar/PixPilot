@@ -63,17 +63,6 @@ def plain(v):
     return str(v)
 
 
-def member(name):
-    """Expose a method under another D-Bus member name (dbus-python keys
-    methods by Python name, and two interfaces both have CreateSession)."""
-
-    def deco(func):
-        func.__name__ = name
-        return func
-
-    return deco
-
-
 def sender_id(sender):
     return sender.lstrip(":").replace(".", "_")
 
@@ -130,7 +119,48 @@ class SessionObj(dbus.service.Object):
         pass
 
 
-class Portal(dbus.service.Object):
+class ShortcutsBase(dbus.service.Object):
+    """GlobalShortcuts. A base class because dbus-python finds a method by
+    its Python name: `CreateSession` of two interfaces cannot share one
+    class, but a subclass method of another interface falls through to
+    the base one."""
+
+    # ---- GlobalShortcuts --------------------------------------------------
+
+    @dbus.service.method(GS, in_signature="a{sv}", out_signature="o", sender_keyword="sender")
+    def CreateSession(self, options, sender=None):
+        path = self.new_session(sender, options, "shortcuts")
+        self.shortcut_session = path
+        log("GlobalShortcuts.CreateSession")
+        return self.respond(sender, options, {"session_handle": path})
+
+    @dbus.service.method(GS, in_signature="oa(sa{sv})sa{sv}", out_signature="o", sender_keyword="sender")
+    def BindShortcuts(self, session, shortcuts, parent, options, sender=None):
+        log("GlobalShortcuts.BindShortcuts", shortcuts=plain(shortcuts))
+        bound = dbus.Array(
+            [
+                dbus.Struct(
+                    (
+                        sid,
+                        dbus.Dictionary(
+                            {"description": info.get("description", ""), "trigger_description": "Ctrl+Alt+F10"},
+                            signature="sv",
+                        ),
+                    ),
+                    signature="sa{sv}",
+                )
+                for sid, info in shortcuts
+            ],
+            signature="(sa{sv})",
+        )
+        return self.respond(sender, options, {"shortcuts": bound})
+
+    @dbus.service.signal(GS, signature="osta{sv}")
+    def Activated(self, session, shortcut_id, timestamp, options):
+        pass
+
+
+class Portal(ShortcutsBase):
     def __init__(self, bus):
         super().__init__(bus, PATH)
         self.bus = bus
@@ -261,41 +291,6 @@ class Portal(dbus.service.Object):
         write_png(path, MON_W * SCALE, MON_H * SCALE)
         uri = "file://" + path.replace(" ", "%20")
         return self.respond(sender, options, {"uri": uri})
-
-    # ---- GlobalShortcuts --------------------------------------------------
-
-    @dbus.service.method(GS, in_signature="a{sv}", out_signature="o", sender_keyword="sender")
-    @member("CreateSession")
-    def gs_create_session(self, options, sender=None):
-        path = self.new_session(sender, options, "shortcuts")
-        self.shortcut_session = path
-        log("GlobalShortcuts.CreateSession")
-        return self.respond(sender, options, {"session_handle": path})
-
-    @dbus.service.method(GS, in_signature="oa(sa{sv})sa{sv}", out_signature="o", sender_keyword="sender")
-    def BindShortcuts(self, session, shortcuts, parent, options, sender=None):
-        log("GlobalShortcuts.BindShortcuts", shortcuts=plain(shortcuts))
-        bound = dbus.Array(
-            [
-                dbus.Struct(
-                    (
-                        sid,
-                        dbus.Dictionary(
-                            {"description": info.get("description", ""), "trigger_description": "Ctrl+Alt+F10"},
-                            signature="sv",
-                        ),
-                    ),
-                    signature="sa{sv}",
-                )
-                for sid, info in shortcuts
-            ],
-            signature="(sa{sv})",
-        )
-        return self.respond(sender, options, {"shortcuts": bound})
-
-    @dbus.service.signal(GS, signature="osta{sv}")
-    def Activated(self, session, shortcut_id, timestamp, options):
-        pass
 
 
 class Control(dbus.service.Object):
