@@ -23,18 +23,20 @@ use windows::Win32::UI::Accessibility::{
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
     UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId, UIA_HyperlinkControlTypeId,
     UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
-    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId, UIA_SelectionItemPatternId,
-    UIA_SemanticZoomControlTypeId, UIA_SeparatorControlTypeId, UIA_SliderControlTypeId,
-    UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
+    UIA_ScrollItemPatternId, UIA_SelectionItemPatternId, UIA_SemanticZoomControlTypeId,
+    UIA_SeparatorControlTypeId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId,
     UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
     UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
     UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
     UIA_WindowControlTypeId,
 };
+use windows::core::BOOL;
 
 use super::{MessageTarget, resolve, uia};
 
@@ -113,6 +115,7 @@ pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
     let mut items: Vec<SnapItem> = Vec::new();
     let mut stack = vec![(top, 0usize, Vec::new())];
     let mut note = String::new();
+    let mut depth_capped = false;
     while let Some((el, depth, path)) = stack.pop() {
         if items.len() >= MAX_ITEMS {
             note = format!("truncated: stopped at {MAX_ITEMS} elements");
@@ -126,9 +129,9 @@ pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
         // a cross-process round-trip each (issue #16) and, unlike a
         // single `FindAll(Subtree)`, a query issued on a child reaches
         // into hosted UIA fragments (Chromium's render widget).
-        if depth < MAX_DEPTH
-            && let Ok(kids) = unsafe { el.FindAllBuildCache(TreeScope_Children, &cond, &req) }
-        {
+        if depth >= MAX_DEPTH {
+            depth_capped = true;
+        } else if let Ok(kids) = unsafe { el.FindAllBuildCache(TreeScope_Children, &cond, &req) } {
             let n = unsafe { kids.Length() }.unwrap_or(0);
             let mut v = Vec::with_capacity(usize::try_from(n).unwrap_or(0).min(256));
             for i in 0..n {
@@ -151,8 +154,17 @@ pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
             out.push(format!("#{} {}", items.len(), line.text));
         }
     }
+    if depth_capped {
+        use std::fmt::Write as _;
+        if !note.is_empty() {
+            note.push_str("; ");
+        }
+        let _ = write!(note, "truncated: depth cap {MAX_DEPTH} reached");
+    }
     if !note.is_empty() {
-        out.push(format!("note: {note}"));
+        out.push(format!(
+            "note: {note}; actionable elements beyond these limits may be missing"
+        ));
     }
 
     let window = matches!(root, ElementRoot::Window(_));
@@ -237,6 +249,7 @@ unsafe fn cache_request(
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
             UIA_ToggleToggleStatePropertyId,
             UIA_ValueValuePropertyId,
         ] {
@@ -262,17 +275,19 @@ struct Line {
     cy: i32,
 }
 
-/// One element's printed line, `None` when it is not worth listing
-/// (disabled or fully offscreen - it cannot be clicked anyway). Reads
-/// the properties [`subtree`] cached, so no round-trip happens here.
+/// One element's printed line, `None` when it is not worth listing:
+/// disabled, or offscreen with neither a name nor a way for `click` to
+/// reach it. Reads the properties [`cache_request`] cached, so no
+/// round-trip happens here.
 #[allow(unsafe_code)]
 unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
     // SAFETY: UIA cached reads on a live element; every failure
     // degrades to a default instead of failing the whole dump.
     unsafe {
-        if !el.CachedIsEnabled().ok()?.as_bool() || el.CachedIsOffscreen().ok()?.as_bool() {
+        if !el.CachedIsEnabled().ok()?.as_bool() {
             return None;
         }
+        let offscreen = el.CachedIsOffscreen().ok()?.as_bool();
         let r = el.CachedBoundingRectangle().ok()?;
         let ctype = el.CachedControlType().unwrap_or(UIA_CustomControlTypeId);
         let name = clean(
@@ -314,9 +329,24 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
         {
             pats.push("scroll".to_owned());
         }
+        let value = el
+            .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok();
+        let focusable = el.CachedIsKeyboardFocusable().is_ok_and(BOOL::as_bool);
+        // Covered windows get their controls flagged IsOffscreen
+        // (Chromium does this on partial occlusions), yet `click`
+        // still activates them through UIA patterns: keep anything
+        // actionable, focusable text surfaces and named elements -
+        // only passive anonymous boxes stay hidden (issue #26).
+        if offscreen
+            && !listable_offscreen(!pats.is_empty() || value.is_some(), focusable, ctype, &name)
+        {
+            return None;
+        }
         let mut text = format!(
-            "{:<11} \"{name}\" [{},{} {}x{}]",
+            "{:<11} {} [{},{} {}x{}]",
             type_name(ctype),
+            shown_name(&name),
             r.left,
             r.top,
             r.right - r.left,
@@ -326,7 +356,7 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
             use std::fmt::Write as _;
             let _ = write!(text, " [{}]", pats.join(" "));
         }
-        if let Ok(v) = el.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        if let Some(v) = value
             && let Ok(val) = v.CachedValue()
         {
             use std::fmt::Write as _;
@@ -337,6 +367,39 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
             cx: r.left + (r.right - r.left) / 2,
             cy: r.top + (r.bottom - r.top) / 2,
         })
+    }
+}
+
+/// Whether an offscreen element still earns a line: `click` can act on
+/// it (`actionable` = a cached Invoke/Toggle/SelectionItem/
+/// ExpandCollapse/ScrollItem/Value pattern), it is a focusable text
+/// surface (Chromium's unnamed Edit/Document/Pane inputs), or it at
+/// least carries a name. Passive anonymous boxes stay hidden.
+fn listable_offscreen(
+    actionable: bool,
+    focusable: bool,
+    ctype: UIA_CONTROLTYPE_ID,
+    name: &str,
+) -> bool {
+    if actionable || !name.is_empty() {
+        return true;
+    }
+    focusable
+        && [
+            UIA_EditControlTypeId.0,
+            UIA_DocumentControlTypeId.0,
+            UIA_PaneControlTypeId.0,
+        ]
+        .contains(&ctype.0)
+}
+
+/// The name slot of a line: `<unnamed>` flags the actionable elements
+/// UIA never labelled (issue #26).
+fn shown_name(name: &str) -> String {
+    if name.is_empty() {
+        String::from("<unnamed>")
+    } else {
+        format!("\"{name}\"")
     }
 }
 
@@ -466,4 +529,62 @@ fn type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
         .iter()
         .find(|(k, _)| *k == id.0)
         .map_or("Control", |(_, n)| n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_names_render_as_unnamed() {
+        assert_eq!(shown_name(""), "<unnamed>");
+        assert_eq!(shown_name("Send"), "\"Send\"");
+        assert_eq!(shown_name("To"), "\"To\"");
+    }
+
+    #[test]
+    fn offscreen_elements_stay_when_actionable_or_named() {
+        // A pattern `click` can invoke keeps the element listed.
+        assert!(listable_offscreen(true, false, UIA_GroupControlTypeId, ""));
+        assert!(listable_offscreen(true, false, UIA_ButtonControlTypeId, ""));
+        // A name alone is enough for an agent to act on it.
+        assert!(listable_offscreen(
+            false,
+            false,
+            UIA_GroupControlTypeId,
+            "Send"
+        ));
+    }
+
+    #[test]
+    fn offscreen_focusable_text_surfaces_stay() {
+        // Chromium's unnamed To-field style inputs: no pattern, no
+        // name, still keyboard-focusable (issue #26).
+        for ctype in [
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+            UIA_PaneControlTypeId,
+        ] {
+            assert!(listable_offscreen(false, true, ctype, ""));
+        }
+        // ...but only on the text-surface types.
+        assert!(!listable_offscreen(false, true, UIA_GroupControlTypeId, ""));
+        assert!(!listable_offscreen(
+            false,
+            true,
+            UIA_ButtonControlTypeId,
+            ""
+        ));
+    }
+
+    #[test]
+    fn offscreen_passive_anonymous_boxes_drop() {
+        assert!(!listable_offscreen(
+            false,
+            false,
+            UIA_GroupControlTypeId,
+            ""
+        ));
+        assert!(!listable_offscreen(false, false, UIA_PaneControlTypeId, ""));
+    }
 }
