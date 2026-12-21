@@ -76,6 +76,10 @@ pub fn key(window: Option<&str>, x: Option<i64>, y: Option<i64>) -> String {
 /// COM elements are `!Send` and cannot live in the snapshot.
 struct SnapItem {
     path: Box<[i32]>,
+    /// The element's name at dump time, for `element:"..."` lookups.
+    name: String,
+    /// The printed line, reported back in the click result.
+    label: String,
     cx: i32,
     cy: i32,
 }
@@ -148,6 +152,8 @@ pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
         if let Some(line) = unsafe { describe(&el) } {
             items.push(SnapItem {
                 path: path.into_boxed_slice(),
+                name: line.name,
+                label: line.text.clone(),
                 cx: line.cx,
                 cy: line.cy,
             });
@@ -180,14 +186,26 @@ pub fn dump(root: &ElementRoot, key: &str) -> Result<String, String> {
     Ok(out.join("\n"))
 }
 
-/// Resolve `#N` of a fresh snapshot into `click` args: an
-/// [`MessageTarget::Element`] carrying the child-index path plus the
-/// screen-space centre stored at dump time (the fallback click point).
+/// What `element` on `click` selects in a snapshot.
+#[derive(Clone, Copy)]
+pub enum Selector<'a> {
+    /// The `#N` line number.
+    Index(u64),
+    /// A case-insensitive substring of the element's name.
+    Name(&'a str),
+}
+
+/// Resolve `element` of a fresh snapshot into `click` args: an
+/// [`MessageTarget::Element`] carrying the child-index path (plus the
+/// printed label for the result) and the screen-space centre stored at
+/// dump time (the fallback click point). A `Name` selector must match
+/// exactly one element.
 ///
 /// # Errors
 /// Readable message when the snapshot is gone, expired, belongs to
-/// another scope, or has no `#N`.
-pub fn resolve_item(key: &str, index: u64) -> Result<(MessageTarget, i32, i32), String> {
+/// another scope, has no `#N`, or a name selects nothing or several
+/// elements.
+pub fn resolve_item(key: &str, sel: Selector<'_>) -> Result<(MessageTarget, i32, i32), String> {
     let mut guard = SNAP
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -200,14 +218,52 @@ pub fn resolve_item(key: &str, index: u64) -> Result<(MessageTarget, i32, i32), 
             "no fresh `elements` snapshot for that scope; call `elements` again",
         ));
     };
-    let Some(item) = snap
-        .items
-        .get(usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX))
-    else {
-        return Err(format!(
-            "no element #{index} in the last `elements` snapshot ({} items)",
-            snap.items.len()
-        ));
+    let item = match sel {
+        Selector::Index(index) => {
+            let Some(item) = snap
+                .items
+                .get(usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX))
+            else {
+                return Err(format!(
+                    "no element #{index} in the last `elements` snapshot ({} items)",
+                    snap.items.len()
+                ));
+            };
+            item
+        }
+        Selector::Name(name) => {
+            let needle = name.trim().to_lowercase();
+            if needle.is_empty() {
+                return Err(String::from("empty `element` name"));
+            }
+            let found: Vec<(usize, &SnapItem)> = snap
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| it.name.to_lowercase().contains(&needle))
+                .collect();
+            match found.len() {
+                0 => {
+                    return Err(format!(
+                        "no element named like `{name}` in the last `elements` snapshot ({} items); unnamed controls are matched by index only",
+                        snap.items.len()
+                    ));
+                }
+                1 => found[0].1,
+                _ => {
+                    let list: Vec<String> = found
+                        .iter()
+                        .take(5)
+                        .map(|(i, it)| format!("#{} {}", i + 1, it.label))
+                        .collect();
+                    return Err(format!(
+                        "`{name}` matches {} elements ({}): click by index instead",
+                        found.len(),
+                        list.join("; ")
+                    ));
+                }
+            }
+        }
     };
     let id = snap.window.then(|| key.to_owned());
     Ok((
@@ -215,6 +271,7 @@ pub fn resolve_item(key: &str, index: u64) -> Result<(MessageTarget, i32, i32), 
             id,
             scope_hwnd: snap.root_hwnd,
             path: item.path.clone(),
+            label: item.label.clone(),
         },
         item.cx,
         item.cy,
@@ -271,6 +328,9 @@ unsafe fn cache_request(
 
 struct Line {
     text: String,
+    /// The element's raw name (uncleaned of case), kept for `element`
+    /// name matching in the snapshot.
+    name: String,
     cx: i32,
     cy: i32,
 }
@@ -364,6 +424,7 @@ unsafe fn describe(el: &IUIAutomationElement) -> Option<Line> {
         }
         Some(Line {
             text,
+            name,
             cx: r.left + (r.right - r.left) / 2,
             cy: r.top + (r.bottom - r.top) / 2,
         })
@@ -473,7 +534,7 @@ unsafe fn top_window(
 }
 
 /// One line of text: whitespace collapsed, capped at `max` chars.
-fn clean(s: &str, max: usize) -> String {
+pub(super) fn clean(s: &str, max: usize) -> String {
     let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}...", &s[..i]),
@@ -482,7 +543,7 @@ fn clean(s: &str, max: usize) -> String {
 }
 
 /// A short label for a UIA control type id.
-fn type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
+pub(super) fn type_name(id: UIA_CONTROLTYPE_ID) -> &'static str {
     const NAMES: &[(i32, &str)] = &[
         (UIA_ButtonControlTypeId.0, "Button"),
         (UIA_CalendarControlTypeId.0, "Calendar"),

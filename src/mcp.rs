@@ -28,7 +28,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer (launch apps there with launch_app). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer (launch apps there with launch_app). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -257,6 +257,9 @@ impl PilotServer {
         target: Option<input::MessageTarget>,
     ) -> CallToolResult {
         let shared = Arc::clone(&self.shared);
+        // A `window`-posted modifier chord is easy to mistake for real
+        // delivery; report it so the caller knows to verify (issue #25).
+        let posted_chord = matches!(&action, Action::Key(spec) if spec.contains('+'));
         let job = move || {
             if crate::agentdesk::active() {
                 crate::agentdesk::run(move || run_action(&shared, &grant, action, target))
@@ -266,7 +269,19 @@ impl PilotServer {
             }
         };
         match tokio::task::spawn_blocking(job).await {
-            Ok(Ok(backend)) => json_result(&json!({"ok": true, "backend": backend})),
+            Ok(Ok(outcome)) => {
+                let mut v = json!({"ok": true, "backend": outcome.backend});
+                if let Some(w) = outcome.window {
+                    v["window"] = json!(w);
+                }
+                if let Some(e) = outcome.element {
+                    v["element"] = json!(e);
+                }
+                if posted_chord && outcome.backend == "message" {
+                    v["modifier_delivery"] = json!("posted");
+                }
+                json_result(&v)
+            }
             Ok(Err((code, msg))) => error_result(&code, &msg),
             Err(e) => error_result("INTERNAL", &e.to_string()),
         }
@@ -439,7 +454,7 @@ fn run_action(
     grant: &ActiveGrant,
     action: Action,
     target: Option<input::MessageTarget>,
-) -> Result<&'static str, (String, String)> {
+) -> Result<input::Outcome, (String, String)> {
     let _guard = action_guard(shared)?;
     let generation = grant.generation;
     if !grant_is_live(shared, generation) {
@@ -478,7 +493,7 @@ fn run_action(
         target
     };
     let result = match (&grant.scope, target) {
-        (GrantScope::Window(id), _) => input::perform(id, action, &authorized).map(|()| "input"),
+        (GrantScope::Window(id), _) => input::perform(id, action, &authorized),
         (GrantScope::Desktop, Some(target)) => {
             input::perform_message(&target, &action, &authorized)
         }
@@ -489,9 +504,7 @@ fn run_action(
                 Err(String::from("unreachable hover"))
             }
         }
-        (GrantScope::Desktop, None) => {
-            input::perform_desktop(action, &authorized).map(|()| "input")
-        }
+        (GrantScope::Desktop, None) => input::perform_desktop(action, &authorized),
     }
     .map_err(|e| ("INPUT_FAILED".to_string(), e));
     if result.is_ok() {
@@ -706,8 +719,9 @@ fn parse_action(
                     allowed.join(", ")
                 ));
             }
-            if let Some(index) = args.get("element").and_then(Value::as_u64) {
-                // #N of a fresh `elements` snapshot on the same scope.
+            if let Some(el) = args.get("element") {
+                // #N or a name substring of a fresh `elements` snapshot
+                // on the same scope.
                 if !desktop {
                     return Err(String::from("`element` needs an active desktop grant"));
                 }
@@ -716,7 +730,24 @@ fn parse_action(
                     args.get("x").and_then(Value::as_i64),
                     args.get("y").and_then(Value::as_i64),
                 );
-                let (t, x, y) = input::elements::resolve_item(&k, index)?;
+                let sel = match el {
+                    Value::String(s) => {
+                        let s = s.trim();
+                        match s.parse::<u64>() {
+                            Ok(n) => input::elements::Selector::Index(n),
+                            Err(_) => input::elements::Selector::Name(s),
+                        }
+                    }
+                    v => match v.as_u64() {
+                        Some(n) => input::elements::Selector::Index(n),
+                        None => {
+                            return Err(String::from(
+                                "`element` must be a #N index or an element name",
+                            ));
+                        }
+                    },
+                };
+                let (t, x, y) = input::elements::resolve_item(&k, sel)?;
                 return Ok((Action::Click(x, y, button.to_string()), Some(t)));
             }
             Ok(Action::Click(
@@ -875,7 +906,7 @@ fn point_props() -> Value {
 /// `window`/`background` targeting arguments for pointer actions.
 fn target_props() -> Value {
     json!({
-        "window": {"type": "string", "description": "Window id from `windows`: act on that window in the background - no cursor move, no focus change; x,y become client-relative pixels."},
+        "window": {"type": "string", "description": "Window id from `windows` (a raw handle in hex like 0xF01E4 also works, e.g. from PixTray's list_windows): act on that window in the background - no cursor move, no focus change; x,y become client-relative pixels."},
         "background": {"type": "boolean", "default": false, "description": "Act on the window under (x,y) in the background - no cursor move, no focus change."},
     })
 }
@@ -883,7 +914,7 @@ fn target_props() -> Value {
 /// `window` targeting for keyboard actions (no point to resolve).
 fn window_prop() -> Value {
     json!({
-        "window": {"type": "string", "description": "Window id from `windows`: post the input to that window's focused control in the background - no focus change."},
+        "window": {"type": "string", "description": "Window id from `windows` (a raw handle in hex like 0xF01E4 also works): post the input to that window's focused control in the background - no focus change."},
     })
 }
 
@@ -905,6 +936,12 @@ fn action_out() -> Value {
             "ok": {"type": "boolean"},
             "backend": {"type": "string", "enum": ["input", "message", "uia"],
                 "description": "input = synthesized OS events; message/uia = background delivery into the target window."},
+            "window": {"type": "string",
+                "description": "Title of the window the action was delivered to - check it against the window you meant; coordinate clicks land on whatever window is topmost at the point."},
+            "element": {"type": "string",
+                "description": "`type \"name\"` of the element an `element` click activated, or of the control under a coordinate click - check it to catch a stale coordinate landing on the wrong control."},
+            "modifier_delivery": {"type": "string", "enum": ["posted"],
+                "description": "present when a modifier chord was posted as messages: apps that poll real key state (Chromium, Electron, games) may not have seen it - verify the effect."},
         }),
         &["ok"],
     )
@@ -1053,7 +1090,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "windows",
             title: "List windows",
-            desc: "List eligible top-level windows for background targeting: `id` (pass it as `window` on the action tools), title, owning app, client-area origin (x,y) and size in virtual-screen pixels, and whether the window is foreground. Requires active consent.",
+            desc: "List eligible top-level windows for background targeting: `id` (pass it as `window` on the action tools; a raw window handle in hex like 0xF01E4 - e.g. a PixTray list_windows id - is also accepted), title, owning app, client-area origin (x,y) and size in virtual-screen pixels, and whether the window is foreground. Requires active consent.",
             input: obj(json!({}), &[]),
             output: Some(json!({
                 "type": "object",
@@ -1077,10 +1114,10 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "elements",
             title: "List UI elements",
-            desc: "Dump the UI Automation tree as numbered text lines - `#N Type \"name\" [x,y wxh] [patterns] = \"value\"` - for agents that cannot use `screenshot`. With no argument it dumps the whole desktop, with `window` (id from `windows`) one window's tree, with `x`+`y` the window under that screen point. Click a listed element with `click` + `element` = #N plus the same scope arguments; indexes expire after 30s. Requires active consent. Limits: Chromium needs accessibility enabled; owner-drawn and game content is invisible to UIA.",
+            desc: "Dump the UI Automation tree as numbered text lines - `#N Type \"name\" [x,y wxh] [patterns] = \"value\"` - for agents that cannot use `screenshot`. With no argument it dumps the whole desktop, with `window` (id from `windows`, or a raw handle in hex like 0xF01E4) one window's tree, with `x`+`y` the window under that screen point. Click a listed element with `click` + `element` = #N (or a name substring matching exactly one element) plus the same scope arguments; indexes expire after 30s. Requires active consent. Limits: Chromium needs accessibility enabled; owner-drawn and game content is invisible to UIA; some actionable unnamed controls may still not appear.",
             input: obj(
                 json!({
-                    "window": {"type": "string", "description": "Window id from `windows`: dump that window's element tree."},
+                    "window": {"type": "string", "description": "Window id from `windows` (or a raw handle in hex like 0xF01E4): dump that window's element tree."},
                     "x": {"type": "integer", "description": "Screen X; with `y`, dump the tree of the window under that point."},
                     "y": {"type": "integer", "description": "Screen Y; see `x`."},
                 }),
@@ -1104,7 +1141,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "click",
             title: "Click",
-            desc: "Click at absolute virtual-screen coordinates - or at `element` #N from a fresh `elements` snapshot (pass the same `window` or `x`+`y` scope the dump used). `button`: left (default), right, double or middle. With `window`/`background`/`element` the click is delivered in the background - UIA Invoke/Toggle first, posted messages otherwise - without moving the cursor or taking focus.",
+            desc: "Click at absolute virtual-screen coordinates - or at `element` from a fresh `elements` snapshot: #N or a name substring like \"Send\" (pass the same `window` or `x`+`y` scope the dump used). Prefer `element`/`window` targeting for web and dynamic layouts: an absolute point lands on whatever window is topmost there and goes stale the instant the app reflows, while an element click activates that exact control even after it moved; `window`/`element`/`background` deliver in the background without moving the cursor or taking focus. `button`: left (default), right, double or middle. The result reports the title of the window that received the click.",
             input: json!({
                 "type": "object",
                 "properties": merge_props(
@@ -1112,7 +1149,7 @@ fn catalogue() -> Vec<Def> {
                         point_props(),
                         json!({
                             "button": {"type": "string", "enum": DESKTOP_BUTTONS, "default": "left"},
-                            "element": {"type": "integer", "minimum": 1, "description": "Click element #N of a fresh `elements` snapshot instead of x,y; pass the same scope arguments (`window` or `x`+`y`) the dump used. Indexes expire after 30s."},
+                            "element": {"description": "Click an element of a fresh `elements` snapshot instead of x,y: its #N index, or a case-insensitive substring of its name when exactly one element matches. Pass the same scope arguments (`window` or `x`+`y`) the dump used. Indexes expire after 30s.", "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string"}]},
                         }),
                     ),
                     target_props(),
@@ -1154,7 +1191,7 @@ fn catalogue() -> Vec<Def> {
                     point_props(),
                     json!({
                         "steps": {"type": "integer", "description": "Wheel steps (negative = down)."},
-                        "window": {"type": "string", "description": "Window id from `windows`: act on that window in the background; x,y become client-relative pixels."},
+                        "window": {"type": "string", "description": "Window id from `windows` (a raw handle in hex like 0xF01E4 also works): act on that window in the background; x,y become client-relative pixels."},
                         "background": {"type": "boolean", "default": false, "description": "Act on the window under (x,y) in the background - no cursor move, no focus change."},
                     }),
                 ),
@@ -1168,7 +1205,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "type_text",
             title: "Type text",
-            desc: "Type Unicode text wherever the keyboard focus currently is; inserts at the caret like a keyboard and never clears existing text. With `window` the text is posted to that window's focused control in the background.",
+            desc: "Type Unicode text wherever the keyboard focus currently is; inserts at the caret like a keyboard and never clears existing text. Without `window` the text goes to the app holding focus - which may not be the window in your screenshot, so prefer `window` when windows overlap; with `window` the text is posted to that window's focused control in the background.",
             input: obj(
                 merge_props(
                     json!({"text": {"type": "string", "description": "Text to type."}}),
@@ -1184,7 +1221,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "press_key",
             title: "Press key",
-            desc: "Press a key or a modifier chord. Accepts enter, tab, escape, backspace, delete, arrows, home, end, space, letters, digits, function keys and chords like ctrl+a, ctrl+shift+s, alt+tab, win+e. With `window` the key messages are posted to that window's focused control in the background (apps that poll key state may not see them).",
+            desc: "Press a key or a modifier chord. Accepts enter, tab, escape, backspace, delete, arrows, home, end, space, letters, digits, function keys and chords like ctrl+a, ctrl+shift+s, alt+tab, win+e. With `window` the key messages are posted to that window's focused control in the background: apps that poll real key state (Chromium, Electron, games) usually ignore posted modifier chords - the result then reports modifier_delivery:\"posted\", and for a reliable chord prefer delivery without `window` while that window holds the focus.",
             input: obj(
                 merge_props(
                     json!({"key": {"type": "string", "description": "Key name or chord, e.g. `f5`, `a`, `ctrl+a`, `ctrl+shift+s`."}}),
@@ -1583,9 +1620,15 @@ mod tests {
             )
             .is_err()
         );
-        // A non-integer `element` is ignored and x,y rules apply.
+        // A numeric string is an index; a name is looked up in the
+        // snapshot. Both need a fresh dump, so both error here. A
+        // non-string, non-integer `element` is rejected outright.
         assert!(parse_action("click", &json!({"element": "3"}), &scope).is_err());
-        assert!(parse_action("click", &json!({"element": "3", "x": 1, "y": 2}), &scope).is_ok());
+        assert!(
+            parse_action("click", &json!({"element": "Subject"}), &scope).is_err(),
+            "no snapshot means a clean error, not a panic"
+        );
+        assert!(parse_action("click", &json!({"element": true}), &scope).is_err());
     }
 
     #[test]

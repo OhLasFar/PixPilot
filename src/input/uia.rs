@@ -25,8 +25,8 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern, TreeScope_Children, TreeScope_Element,
-    UIA_BoundingRectanglePropertyId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_CustomControlTypeId, UIA_InvokePatternId,
+    UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId,
 };
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -113,6 +113,48 @@ pub fn native_root(el: &windows::Win32::UI::Accessibility::IUIAutomationElement)
             cur = walker.GetParentElement(&cur).ok()?;
         }
         None
+    }
+}
+
+/// The `elements`-style `type "name"` label of the topmost element at
+/// `screen`, or `None` when UIA is unavailable, nothing is there, or the
+/// hit belongs to a different top-level window than `root`. Reporting
+/// it in a click result lets an agent notice immediately when a stale
+/// coordinate landed on the wrong control (issue #23).
+#[allow(unsafe_code)]
+pub fn name_at(screen: POINT, root: HWND) -> Option<String> {
+    unsafe {
+        let automation = automation().ok()?;
+        let hit = automation
+            .ElementFromPoint(WIN_POINT {
+                x: screen.x,
+                y: screen.y,
+            })
+            .ok()?;
+        // Same-window proof as `invoke_at`: climb to the ancestor
+        // carrying a native window handle and compare top-level roots.
+        let walker = automation.ControlViewWalker().ok()?;
+        let mut cur = hit.clone();
+        let mut found: HWND = std::ptr::null_mut();
+        for _ in 0..HANDLE_CLIMB {
+            if let Ok(native) = cur.CurrentNativeWindowHandle()
+                && !native.0.is_null()
+            {
+                found = GetAncestor(native.0 as HWND, GA_ROOT);
+                break;
+            }
+            cur = walker.GetParentElement(&cur).ok()?;
+        }
+        if found.is_null() || found != root {
+            return None;
+        }
+        let role =
+            super::elements::type_name(hit.CurrentControlType().unwrap_or(UIA_CustomControlTypeId));
+        let name = super::elements::clean(
+            &hit.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+            80,
+        );
+        Some(format!("{role} \"{name}\""))
     }
 }
 

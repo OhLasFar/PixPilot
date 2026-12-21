@@ -143,7 +143,10 @@ pub fn validate_desktop_key(key: &str) -> Result<(), String> {
 /// the reserved chord is requested, the action budget elapses, or
 /// `SendInput` fails.
 #[allow(clippy::needless_pass_by_value)] // signature is part of the public contract
-pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<(), String> {
+pub fn perform_desktop(
+    action: Action,
+    authorized: &dyn Fn() -> bool,
+) -> Result<super::Outcome, String> {
     match &action {
         Action::Move(x, y) => move_pointer(*x, *y, authorized),
         Action::Click(x, y, button) => click(*x, *y, button, authorized),
@@ -152,6 +155,52 @@ pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<
         Action::Text(text) => type_text(text, authorized),
         Action::Key(spec) => chord(spec, authorized),
     }
+    .map(|()| {
+        let (window, element) = receiving(&action);
+        super::Outcome {
+            backend: "input",
+            window,
+            element,
+        }
+    })
+}
+
+/// What a desktop action most plausibly reached: the title of the
+/// window under the pointer point (or the foreground window for text
+/// and chords), plus the `elements`-style label of the control at that
+/// point for pointer actions. Reported in the result so an agent can
+/// detect input landing on a window or control other than the one it
+/// meant (issues #23 and #24); `None` when a lookup fails.
+#[allow(unsafe_code)]
+fn receiving(action: &Action) -> (Option<String>, Option<String>) {
+    let pt = match action {
+        Action::Click(x, y, _)
+        | Action::Move(x, y)
+        | Action::Scroll(x, y, _)
+        | Action::Drag(x, y, ..) => Some(POINT { x: *x, y: *y }),
+        Action::Text(_) | Action::Key(_) => None,
+    };
+    // SAFETY: read-only hit-test / foreground queries on live handles.
+    let hwnd = unsafe {
+        match pt {
+            Some(pt) => {
+                let hit = WindowFromPoint(pt);
+                if hit.is_null() {
+                    return (None, None);
+                }
+                let root = GetAncestor(hit, GA_ROOT);
+                if root.is_null() { hit } else { root }
+            }
+            None => GetForegroundWindow(),
+        }
+    };
+    if hwnd.is_null() {
+        return (None, None);
+    }
+    let title = super::window_text(hwnd);
+    let title = if title.is_empty() { None } else { Some(title) };
+    let element = pt.and_then(|pt| super::uia::name_at(pt, hwnd));
+    (title, element)
 }
 
 // ---------------------------------------------------------------------------
