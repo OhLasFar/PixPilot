@@ -294,10 +294,14 @@ impl Worker {
                     .live
                     .as_ref()
                     .ok_or("the remote control session is not running")?;
-                if let Err(e) = inject(live, ev).await {
-                    // A dead session: start over at the next action.
-                    self.close().await;
-                    return Err(e);
+                match inject(live, ev).await {
+                    Ok(()) => {}
+                    Err(Fault::Refused(e)) => return Err(e),
+                    Err(Fault::Portal(e)) => {
+                        // A dead session: start over at the next action.
+                        self.close().await;
+                        return Err(e);
+                    }
                 }
                 Ok(Reply::Done)
             }
@@ -426,7 +430,15 @@ async fn start(generation: u64) -> ashpd::Result<Live> {
     })
 }
 
-async fn inject(live: &Live, ev: Event) -> Result<(), String> {
+/// Why an event was not delivered.
+enum Fault {
+    /// Our own check refused it (the session is fine).
+    Refused(String),
+    /// The portal call failed (the session may be gone).
+    Portal(String),
+}
+
+async fn inject(live: &Live, ev: Event) -> Result<(), Fault> {
     let p = &live.proxy;
     let s = &live.session;
     let state = |down: bool| {
@@ -438,8 +450,9 @@ async fn inject(live: &Live, ev: Event) -> Result<(), String> {
     };
     let res = match ev {
         Event::Motion(x, y) => {
-            let (node, rx, ry) = locate(&live.areas, x, y)
-                .ok_or_else(|| format!("point ({x}, {y}) is not on a shared monitor"))?;
+            let (node, rx, ry) = locate(&live.areas, x, y).ok_or_else(|| {
+                Fault::Refused(format!("point ({x}, {y}) is not on a shared monitor"))
+            })?;
             p.notify_pointer_motion_absolute(s, node, rx, ry, Default::default())
                 .await
         }
@@ -448,7 +461,8 @@ async fn inject(live: &Live, ev: Event) -> Result<(), String> {
                 .await
         }
         Event::Key(keysym, down) => {
-            let sym = i32::try_from(keysym).map_err(|_| format!("bad keysym {keysym:#x}"))?;
+            let sym = i32::try_from(keysym)
+                .map_err(|_| Fault::Refused(format!("bad keysym {keysym:#x}")))?;
             p.notify_keyboard_keysym(s, sym, state(down), Default::default())
                 .await
         }
@@ -458,7 +472,7 @@ async fn inject(live: &Live, ev: Event) -> Result<(), String> {
                 .await
         }
     };
-    res.map_err(|e| portal_error(&e))
+    res.map_err(|e| Fault::Portal(portal_error(&e)))
 }
 
 async fn capture() -> Result<Vec<u8>, String> {
