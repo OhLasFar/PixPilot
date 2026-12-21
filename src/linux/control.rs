@@ -252,8 +252,7 @@ impl Ui {
                     GrabMode::ASYNC,
                     GrabMode::ASYNC,
                 )
-                .ok()
-                .is_some_and(|c| c.check().is_ok());
+                .is_ok_and(|c| c.check().is_ok());
             if !ok {
                 // Another client owns the chord: no emergency stop.
                 let _ = self.conn.ungrab_key(code, self.root, ModMask::ANY);
