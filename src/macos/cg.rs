@@ -192,7 +192,7 @@ fn text(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Normal-layer windows on screen, front to back.
+/// App windows on screen (layers below the Dock), front to back.
 #[must_use]
 pub fn windows() -> Vec<WinInfo> {
     let opts = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
@@ -205,18 +205,10 @@ pub fn windows() -> Vec<WinInfo> {
         unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast::<NSArray<_>>() };
     let _: &CFArray = &list;
     let mut out = Vec::new();
-    let debug = std::env::var_os("PIXPILOT_DEBUG_WINDOWS").is_some();
     for dict in arr {
-        if debug {
-            eprintln!(
-                "window: layer={:?} pid={:?} owner={:?} name={:?}",
-                number(&dict, "kCGWindowLayer"),
-                number(&dict, "kCGWindowOwnerPID"),
-                text(&dict, "kCGWindowOwnerName"),
-                text(&dict, "kCGWindowName"),
-            );
-        }
-        if number(&dict, "kCGWindowLayer") != Some(0.0) {
+        // App windows: normal (0) up to floating and always-on-top
+        // levels, below the Dock (20), menu bar and system overlays.
+        if !number(&dict, "kCGWindowLayer").is_some_and(|l| (0.0..20.0).contains(&l)) {
             continue;
         }
         let Some(bounds) = dict

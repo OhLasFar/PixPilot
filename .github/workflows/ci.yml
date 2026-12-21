@@ -94,5 +94,4 @@ jobs:
         timeout-minutes: 3
         env:
           PIXPILOT_TEST_DISPOSABLE: "1"
-          PIXPILOT_DEBUG_WINDOWS: "1"
         run: python3 scripts/desktop_e2e.py target/debug/PixPilot
