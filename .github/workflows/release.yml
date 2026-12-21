@@ -229,7 +229,7 @@ jobs:
 
           Optional standalone companion to PixTray for explicitly
           user-authorized agent input control on Windows and Linux
-          (X11). Consent is a
+          (X11 and Wayland). Consent is a
           single local toggle: the whole desktop, always until stopped,
           revocable at any moment with Ctrl+Alt+F10 or the pink banner,
           and never granted automatically.
@@ -258,7 +258,7 @@ jobs:
           Artifacts: ``PixPilot.exe`` (portable exe), the
           ``PixPilot-$tag-windows-x64.zip`` portable archive,
           ``PixPilot-setup-$tag.exe`` (per-user installer, no admin
-          rights), ``PixPilot-$tag-linux-x64.tar.gz`` (Linux X11 binary,
+          rights), ``PixPilot-$tag-linux-x64.tar.gz`` (Linux binary, X11 and Wayland,
           see the README's Linux section), ``SHA256SUMS.txt`` and
           ``THIRD_PARTY_LICENSES.html``.
 
