@@ -80,6 +80,16 @@ pub struct Outcome {
     pub element: Option<String>,
 }
 
+/// The [`Outcome`] every synthesized action reports on this backend:
+/// `input`, with no receiving-window or element detail.
+fn input_outcome() -> Outcome {
+    Outcome {
+        backend: "input",
+        window: None,
+        element: None,
+    }
+}
+
 /// Accessibility trees are not available on macOS yet.
 pub mod elements {
     use super::MessageTarget;
@@ -598,11 +608,7 @@ pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<
             s.release_all()
         }
     }
-    .map(|()| Outcome {
-        backend: "input",
-        window: None,
-        element: None,
-    })
+    .map(|()| input_outcome())
 }
 
 /// Bring the window's app to the front (keyboard focus).

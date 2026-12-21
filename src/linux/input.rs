@@ -88,6 +88,16 @@ pub struct Outcome {
     pub element: Option<String>,
 }
 
+/// The [`Outcome`] every synthesized action reports on this backend:
+/// `input`, with no receiving-window or element detail.
+fn input_outcome() -> Outcome {
+    Outcome {
+        backend: "input",
+        window: None,
+        element: None,
+    }
+}
+
 /// Accessibility trees are not available on Linux yet.
 pub mod elements {
     use super::MessageTarget;
@@ -610,11 +620,7 @@ fn point_on_screen(x: i32, y: i32) -> Result<(), String> {
 #[allow(clippy::needless_pass_by_value)] // same signature as on Windows
 pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<Outcome, String> {
     if crate::linux::portal::active() {
-        return perform_portal(&action, authorized).map(|()| Outcome {
-            backend: "input",
-            window: None,
-            element: None,
-        });
+        return perform_portal(&action, authorized).map(|()| input_outcome());
     }
     match &action {
         Action::Move(x, y) => {
@@ -709,11 +715,7 @@ pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<
             s.sync()
         }
     }
-    .map(|()| Outcome {
-        backend: "input",
-        window: None,
-        element: None,
-    })
+    .map(|()| input_outcome())
 }
 
 /// Wayland: the same actions through the RemoteDesktop portal. The
