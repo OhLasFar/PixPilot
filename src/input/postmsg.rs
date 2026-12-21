@@ -75,10 +75,13 @@ pub enum Target {
     /// `scope_hwnd` the HWND the dump was built from (`0` = desktop
     /// root) and `path` the child-index chain down to the element.
     /// Pointer coordinates stay screen-space for the message fallback.
+    /// `label` is the element's printed `elements` line, echoed back in
+    /// the action result so the caller can verify what was activated.
     Element {
         id: Option<String>,
         scope_hwnd: isize,
         path: Box<[i32]>,
+        label: String,
     },
 }
 
@@ -88,8 +91,10 @@ pub enum Target {
 /// (`uia::activate_at`): a semantic `Invoke` or `Toggle` on the control
 /// is more reliable than a synthesized `WM_LBUTTONDOWN/UP` pair when the
 /// application exposes it. When UIA has no actionable pattern the call
-/// falls back to posting messages. The returned string is the backend
-/// that ran (`"uia"` or `"message"`), for the action result.
+/// falls back to posting messages. The returned [`super::Outcome`]
+/// carries the backend that ran (`"uia"` or `"message"`), the title of
+/// the window the action resolved to, and the snapshot label of an
+/// `element` target, for the action result.
 ///
 /// # Errors
 /// Returns a description when authorization is missing or revoked, the
@@ -101,11 +106,25 @@ pub fn perform(
     target: &Target,
     action: &Action,
     authorized: &dyn Fn() -> bool,
-) -> Result<&'static str, String> {
+) -> Result<super::Outcome, String> {
+    let element_label = match target {
+        Target::Element { label, .. } => Some(label.clone()),
+        _ => None,
+    };
     let resolved = resolve_target(target, action)?;
+    let window = Some(super::window_text(resolved.root));
+    let done = |backend: &'static str, element: Option<String>| super::Outcome {
+        backend,
+        window: window.clone(),
+        element,
+    };
     match action {
         Action::Click(x, y, button) => {
             let screen = resolved.screen_point(*x, *y)?;
+            // An `element` target already knows its label; a coordinate
+            // click reports the control under the point instead (issue
+            // #23: a stale coordinate must be visible in the result).
+            let hit_label = element_label.or_else(|| super::uia::name_at(screen, resolved.root));
             // An `element` target activates that exact element - no
             // hit-test at all, so nothing under or over the pointer can
             // redirect it. A `window` target resolves the element inside
@@ -122,27 +141,31 @@ pub fn perform(
                     None => super::uia::activate_in(screen, resolved.root),
                 };
             if activated {
-                return Ok("uia");
+                return Ok(done("uia", hit_label));
             }
             let pt = resolved.hit_client(screen)?;
-            click(&resolved, pt, button, authorized).map(|()| "message")
+            click(&resolved, pt, button, authorized).map(|()| done("message", hit_label))
         }
         Action::Scroll(x, y, detents) => {
             let screen = resolved.screen_point(*x, *y)?;
-            scroll(&resolved, screen, *detents, authorized).map(|()| "message")
+            scroll(&resolved, screen, *detents, authorized).map(|()| done("message", element_label))
         }
         Action::Move(x, y) => {
             let screen = resolved.screen_point(*x, *y)?;
             let pt = resolved.hit_client(screen)?;
-            move_pointer(&resolved, pt, authorized).map(|()| "message")
+            move_pointer(&resolved, pt, authorized).map(|()| done("message", element_label))
         }
         Action::Drag(x1, y1, x2, y2) => {
             resolved.screen_point(*x1, *y1)?;
             resolved.screen_point(*x2, *y2)?;
-            drag(&resolved, *x1, *y1, *x2, *y2, authorized).map(|()| "message")
+            drag(&resolved, *x1, *y1, *x2, *y2, authorized).map(|()| done("message", element_label))
         }
-        Action::Text(text) => type_text(&resolved, text, authorized).map(|()| "message"),
-        Action::Key(spec) => chord(&resolved, spec, authorized).map(|()| "message"),
+        Action::Text(text) => {
+            type_text(&resolved, text, authorized).map(|()| done("message", element_label))
+        }
+        Action::Key(spec) => {
+            chord(&resolved, spec, authorized).map(|()| done("message", element_label))
+        }
     }
 }
 
@@ -241,6 +264,7 @@ fn resolve_target(target: &Target, action: &Action) -> Result<Resolved, String> 
             id,
             scope_hwnd,
             path,
+            ..
         } => {
             // Re-walk the dump's child-index path: the element itself
             // answers whether it still exists (COM objects cannot be
@@ -790,7 +814,7 @@ mod tests {
             &Action::Text(String::from("Hi")),
             &grant,
         )?;
-        assert_eq!(backend, "message");
+        assert_eq!(backend.backend, "message");
         pump();
         assert_eq!(edit.text(), "Hi", "posted text must reach the control");
 
@@ -884,7 +908,7 @@ mod tests {
             &Action::Click(40, 50, String::from("middle")),
             &grant,
         )?;
-        assert_eq!(backend, "message");
+        assert_eq!(backend.backend, "message");
         pump();
         let got = RECEIVED.lock().expect("log");
         let down = got.iter().find(|(m, _, _)| *m == WM_MBUTTONDOWN);

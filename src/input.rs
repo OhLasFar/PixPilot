@@ -159,6 +159,23 @@ pub enum Action {
     Key(String),
 }
 
+/// What a performed action reports back: the backend that delivered it
+/// plus descriptive fields so the caller can verify where it landed
+/// (issue #24: a coordinate click landing on an unexpected window was
+/// invisible in the result).
+#[derive(Debug)]
+pub struct Outcome {
+    /// `input` for synthesized OS events, `message`/`uia` for background
+    /// delivery into the target window.
+    pub backend: &'static str,
+    /// Title of the top-level window that received the action, when the
+    /// backend could determine it.
+    pub window: Option<String>,
+    /// The `elements` line of the element an `element` click resolved,
+    /// when one was targeted.
+    pub element: Option<String>,
+}
+
 /// Set the process to per-monitor v2 DPI awareness, best effort.
 ///
 /// Call once, before any UI is created. Falls back to system DPI aware on
@@ -204,7 +221,7 @@ pub fn windows() -> Vec<Window> {
 /// Returns a description when the id is malformed, the window is gone, its
 /// identity no longer matches, or it stopped being eligible.
 pub fn lookup(id: &str) -> Result<Window, String> {
-    revalidate(&parse_id(id)?)
+    revalidate(&identity_for(id)?)
 }
 
 /// Best-effort foreground activation of a granted window.
@@ -239,8 +256,9 @@ pub fn focus(id: &str) -> Result<(), String> {
 /// the client area or occluded, a modifier is held, the action content is
 /// outside the allowlist, the action budget elapses, or `SendInput` fails.
 #[allow(clippy::needless_pass_by_value)] // signature is part of the public contract
-pub fn perform(id: &str, action: Action, authorized: &dyn Fn() -> bool) -> Result<(), String> {
-    let (hwnd, _) = resolve(id)?;
+pub fn perform(id: &str, action: Action, authorized: &dyn Fn() -> bool) -> Result<Outcome, String> {
+    let (hwnd, window) = resolve(id)?;
+    let title = window.title;
     match &action {
         Action::Move(x, y) => {
             let guard = ActionGuard::begin(hwnd, authorized, true, ACTION_BUDGET)?;
@@ -297,6 +315,27 @@ pub fn perform(id: &str, action: Action, authorized: &dyn Fn() -> bool) -> Resul
             press(&mut guard, vk_input(vk, false), vk_input(vk, true))
         }
     }
+    .map(|()| Outcome {
+        backend: "input",
+        window: Some(title),
+        element: match &action {
+            Action::Click(x, y, _) => click_target_label(hwnd, *x, *y),
+            _ => None,
+        },
+    })
+}
+
+/// The `elements`-style label of the control a client-space click at
+/// (`x`, `y`) inside `hwnd` lands on, or `None` when UIA cannot say
+/// (issue #23: the hit control is part of the click result).
+#[allow(unsafe_code)]
+fn click_target_label(hwnd: HWND, x: i32, y: i32) -> Option<String> {
+    let mut pt = POINT { x, y };
+    // SAFETY: read-only coordinate conversion on a live window handle.
+    if unsafe { ClientToScreen(hwnd, &raw mut pt) } == 0 {
+        return None;
+    }
+    uia::name_at(pt, hwnd)
 }
 
 // ---------------------------------------------------------------------------
@@ -352,9 +391,43 @@ fn parse_id(id: &str) -> Result<Identity, String> {
 
 /// Validate an id and return the live window plus its snapshot.
 fn resolve(id: &str) -> Result<(HWND, Window), String> {
-    let ident = parse_id(id)?;
+    let ident = identity_for(id)?;
     let window = revalidate(&ident)?;
     Ok((ident.hwnd, window))
+}
+
+/// Decode an id into an [`Identity`]. Besides the four-field format
+/// [`encode_id`] produces, a bare window handle in hexadecimal is
+/// accepted - `0x1a2b3c` or `1a2b3c` - which is what sibling tools such
+/// as `PixTray`'s `list_windows` reports (issue #24). The live process and
+/// class are queried at resolve time, so the recycled-handle checks in
+/// [`revalidate`] still apply unchanged.
+fn identity_for(id: &str) -> Result<Identity, String> {
+    let err = match parse_id(id) {
+        Ok(ident) => return Ok(ident),
+        Err(e) => e,
+    };
+    let hex = id
+        .strip_prefix("0x")
+        .or_else(|| id.strip_prefix("0X"))
+        .unwrap_or(id);
+    if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(err);
+    }
+    let hwnd = usize::from_str_radix(hex, 16).map_err(|_| err.clone())? as HWND;
+    if hwnd.is_null() {
+        return Err(err);
+    }
+    eligibility(hwnd)?;
+    let pid = window_pid(hwnd).ok_or_else(|| err.clone())?;
+    let created = query_process(pid).ok_or_else(|| err.clone())?.created;
+    let tag = class_tag(&class_name(hwnd));
+    Ok(Identity {
+        hwnd,
+        pid,
+        created,
+        tag,
+    })
 }
 
 /// Re-check identity and eligibility of a decoded id.
@@ -849,7 +922,7 @@ fn window_flags(hwnd: HWND) -> (u32, bool) {
 }
 
 #[allow(unsafe_code)]
-fn window_text(hwnd: HWND) -> String {
+pub(super) fn window_text(hwnd: HWND) -> String {
     // SAFETY: the buffer is sized from GetWindowTextLengthW plus a
     // terminator; GetWindowTextW writes at most that many UTF-16 units.
     unsafe {

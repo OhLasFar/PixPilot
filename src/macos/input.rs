@@ -66,6 +66,20 @@ pub enum MessageTarget {
     Point(i32, i32),
 }
 
+/// What a performed action reports back: the delivery backend plus
+/// descriptive fields so the caller can verify where it landed. Only
+/// the window title of a `window` target is known on macOS; the field
+/// set matches the Windows backend (issue #24).
+#[derive(Debug)]
+pub struct Outcome {
+    /// `input` for synthesized events.
+    pub backend: &'static str,
+    /// Title of the window the action targeted, when known.
+    pub window: Option<String>,
+    /// Unused on macOS (no element trees yet).
+    pub element: Option<String>,
+}
+
 /// Accessibility trees are not available on macOS yet.
 pub mod elements {
     use super::MessageTarget;
@@ -87,11 +101,22 @@ pub mod elements {
 
     const UNSUPPORTED: &str = "UNSUPPORTED_ON_PLATFORM: element trees are not available on macOS yet; use screenshot and coordinates";
 
+    /// Same selector type as the Windows backend (`click` accepts a #N
+    /// index or a name substring); never reaches a real dump here.
+    #[derive(Clone, Copy)]
+    pub enum Selector<'a> {
+        Index(u64),
+        Name(&'a str),
+    }
+
     pub fn dump(_root: &ElementRoot, _key: &str) -> Result<String, String> {
         Err(UNSUPPORTED.to_owned())
     }
 
-    pub fn resolve_item(_key: &str, _index: u64) -> Result<(MessageTarget, i32, i32), String> {
+    pub fn resolve_item(
+        _key: &str,
+        _sel: Selector<'_>,
+    ) -> Result<(MessageTarget, i32, i32), String> {
         Err(UNSUPPORTED.to_owned())
     }
 }
@@ -476,7 +501,7 @@ fn point_on_screen(x: i32, y: i32) -> Result<(), String> {
 
 /// Full-desktop action with real input: global points.
 #[allow(clippy::needless_pass_by_value)] // same signature as on Windows
-pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<(), String> {
+pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<Outcome, String> {
     match &action {
         Action::Move(x, y) => {
             point_on_screen(*x, *y)?;
@@ -573,6 +598,11 @@ pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<
             s.release_all()
         }
     }
+    .map(|()| Outcome {
+        backend: "input",
+        window: None,
+        element: None,
+    })
 }
 
 /// Bring the window's app to the front (keyboard focus).
@@ -594,12 +624,12 @@ pub fn perform_message(
     target: &MessageTarget,
     action: &Action,
     authorized: &dyn Fn() -> bool,
-) -> Result<&'static str, String> {
-    let (dx, dy, pid) = match target {
-        MessageTarget::Point(..) => (0, 0, None),
+) -> Result<Outcome, String> {
+    let (dx, dy, pid, title) = match target {
+        MessageTarget::Point(..) => (0, 0, None, None),
         MessageTarget::Window(id) => {
             let w = lookup(id)?;
-            (w.x, w.y, Some(parse_id(&w.id)?.1))
+            (w.x, w.y, Some(parse_id(&w.id)?.1), Some(w.title))
         }
     };
     let shifted = match action.clone() {
@@ -614,13 +644,16 @@ pub fn perform_message(
             keys
         }
     };
-    perform_desktop(shifted, authorized).map(|()| "input")
+    perform_desktop(shifted, authorized).map(|mut o| {
+        o.window = title;
+        o
+    })
 }
 
 /// A per-window grant: same as a `window` target.
 #[allow(clippy::needless_pass_by_value)] // same signature as on Windows
-pub fn perform(id: &str, action: Action, authorized: &dyn Fn() -> bool) -> Result<(), String> {
-    perform_message(&MessageTarget::Window(id.to_owned()), &action, authorized).map(|_| ())
+pub fn perform(id: &str, action: Action, authorized: &dyn Fn() -> bool) -> Result<Outcome, String> {
+    perform_message(&MessageTarget::Window(id.to_owned()), &action, authorized)
 }
 
 #[cfg(test)]
