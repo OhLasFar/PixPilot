@@ -91,6 +91,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Desktop end to end (runner desktop)
+        timeout-minutes: 3
         env:
           PIXPILOT_TEST_DISPOSABLE: "1"
-        run: timeout 180 python3 scripts/desktop_e2e.py target/debug/PixPilot
+        run: python3 scripts/desktop_e2e.py target/debug/PixPilot
