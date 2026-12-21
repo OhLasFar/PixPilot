@@ -1,8 +1,8 @@
 name: Release
 
-# Pushing a tag `v*` builds the Windows and Linux releases on GitHub and
+# Pushing a tag `v*` builds the Windows, Linux and macOS releases on GitHub and
 # opens a DRAFT GitHub Release with every artifact: the exe, the portable
-# zip, the Inno Setup installer, the Linux tarball, SHA256SUMS.txt and THIRD_PARTY_LICENSES.html.
+# zip, the Inno Setup installer, the Linux and macOS tarballs, SHA256SUMS.txt and THIRD_PARTY_LICENSES.html.
 # The tag must match Cargo.toml's version exactly (`v<version>`). Tags
 # with a `-` (v0.1.0-beta.1) become pre-releases. Tag a commit only once
 # its CI is green.
@@ -55,9 +55,41 @@ jobs:
           name: linux-dist
           path: dist/
 
+  macos:
+    name: build (macos universal)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+      - name: Tests
+        run: cargo test --locked
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name="PixPilot-v$ver-macos-universal"
+          mkdir -p "dist/$name"
+          lipo -create -output "dist/$name/PixPilot" \
+            target/aarch64-apple-darwin/release/PixPilot \
+            target/x86_64-apple-darwin/release/PixPilot
+          lipo -info "dist/$name/PixPilot"
+          cp LICENSE README.md THIRD_PARTY_NOTICES.txt "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/
+
   windows:
     name: build + draft release (windows x64)
-    needs: linux
+    needs: [linux, macos]
     runs-on: windows-latest
     permissions:
       contents: write # create the draft release
@@ -211,6 +243,12 @@ jobs:
           name: linux-dist
           path: dist/
 
+      - name: macOS archive
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/
+
       - name: Checksums and notes
         shell: pwsh
         run: |
@@ -228,8 +266,8 @@ jobs:
           # PixPilot $tag
 
           Optional standalone companion to PixTray for explicitly
-          user-authorized agent input control on Windows and Linux
-          (X11 and Wayland). Consent is a
+          user-authorized agent input control on Windows, Linux
+          (X11 and Wayland) and macOS. Consent is a
           single local toggle: the whole desktop, always until stopped,
           revocable at any moment with Ctrl+Alt+F10 or the pink banner,
           and never granted automatically.
@@ -259,7 +297,8 @@ jobs:
           ``PixPilot-$tag-windows-x64.zip`` portable archive,
           ``PixPilot-setup-$tag.exe`` (per-user installer, no admin
           rights), ``PixPilot-$tag-linux-x64.tar.gz`` (Linux binary, X11 and Wayland,
-          see the README's Linux section), ``SHA256SUMS.txt`` and
+          see the README's Linux section), ``PixPilot-$tag-macos-universal.tar.gz``
+          (Apple silicon and Intel, see the README's macOS section), ``SHA256SUMS.txt`` and
           ``THIRD_PARTY_LICENSES.html``.
 
           ## All changes

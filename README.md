@@ -1,14 +1,15 @@
 # PixPilot
 
 An optional, standalone companion to [PixTray](https://github.com/OhLasFar/pixtray)
-for explicitly user-authorized agent mouse and keyboard control on Windows
-and Linux (X11 and Wayland).
+for explicitly user-authorized agent mouse and keyboard control on Windows,
+Linux (X11 and Wayland) and macOS.
 PixTray gives agents eyes only: it never clicks and never types. PixPilot is
 the separate, opt-in project that adds hands, strictly behind a single local
 toggle covering the whole desktop, always until the user stops it.
 
 Windows x64 with the Microsoft Edge WebView2 Runtime. Interface in English
 and French. Linux x64 on X11 or Wayland (see [Linux](#linux-x11-and-wayland)).
+macOS 11 or later, Apple silicon and Intel (see [macOS](#macos)).
 [Download the latest release](https://github.com/OhLasFar/PixPilot/releases/latest).
 
 ## Consent model
@@ -261,6 +262,45 @@ Differences from Windows, for now:
   `UNSUPPORTED_ON_PLATFORM`.
 - The agent cursor is hidden for the agent's own `screenshot`, but other
   screen recorders see it. Without a compositor it has hard edges.
+
+## macOS
+
+The macOS build posts input through CoreGraphics events, lists windows
+with the CoreGraphics window list, captures with the system
+`screencapture` tool and draws the banner and the agent cursor in
+borderless AppKit windows (both kept out of screen captures). Same
+consent model, same MCP tools, same `arm | stop | state | quit`
+contract. One universal binary runs on Apple silicon and Intel.
+
+```sh
+tar xzf PixPilot-vX.Y.Z-macos-universal.tar.gz
+xattr -d com.apple.quarantine PixPilot-vX.Y.Z-macos-universal/PixPilot   # unsigned build
+./PixPilot-vX.Y.Z-macos-universal/PixPilot &        # holds Ctrl+Option+F10, draws the banner
+./PixPilot-vX.Y.Z-macos-universal/PixPilot arm      # enable agent control
+```
+
+Agent config: `{"command": "/path/to/PixPilot", "args": ["mcp"]}`. State
+lives in `~/Library/Application Support/PixPilot`.
+
+Permissions: macOS grants them to the app that starts PixPilot (your
+terminal, or the agent client that runs `PixPilot mcp`):
+
+- **Accessibility** (System Settings > Privacy & Security >
+  Accessibility) for mouse and keyboard input. The first action asks
+  for it and fails until it is allowed.
+- **Screen Recording** (System Settings > Privacy & Security > Screen
+  & System Audio Recording) for `screenshot` and for window titles in
+  `windows`.
+
+The emergency stop is **Ctrl+Option+F10** (hold Fn on a laptop
+keyboard if F10 is a media key); it needs no permission. The `alt`
+modifier in key chords is Option, `win`/`cmd`/`super` is Command.
+
+Differences from Windows, for now: no menu bar icon or control window
+(arm with `PixPilot arm` or from PixTray); `window` and `background`
+targets use real input at that window's position, then put the pointer
+back when `preserve_pointer` is on; `elements`, the agent desktop and
+`clipboard_files` return `UNSUPPORTED_ON_PLATFORM`.
 
 ## Limitations
 

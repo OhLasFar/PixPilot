@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""PixPilot Linux (X11) end-to-end test, for a disposable Xvfb display.
+"""PixPilot desktop end-to-end test, for a disposable CI desktop.
 
-Runs against the real X server named by $DISPLAY (CI starts Xvfb and a
-window manager): starts a Tk window the test owns, launches
+Linux: runs against the real X server named by $DISPLAY (CI starts Xvfb
+and a window manager). macOS: runs on the runner's logged-in desktop,
+whose terminal is allowed Accessibility and Screen Recording.
+
+Starts a Tk window the test owns, launches
 `PixPilot mcp`, arms consent with `PixPilot arm`, then drives MCP over
 stdio: status, windows, screenshot, click into the entry, type_text,
 press_key enter, clipboard round trip, stop. The Tk app writes what it
@@ -11,7 +14,7 @@ received to a file; the test compares it with what was typed.
 It refuses to run outside CI (`GITHUB_ACTIONS=true` and
 `PIXPILOT_TEST_DISPOSABLE=1`): it sends real input to the display.
 
-    python3 scripts/linux_e2e.py target/debug/PixPilot
+    python3 scripts/desktop_e2e.py target/debug/PixPilot
 
 Exit code 0 = pass, 1 = fail.
 """
@@ -24,7 +27,8 @@ import sys
 import tempfile
 import time
 
-TYPED = "Hello from PixPilot, X11! 42 \u00e9t\u00e9"
+MAC = sys.platform == "darwin"
+TYPED = "Hello from PixPilot, %s! 42 \u00e9t\u00e9" % ("macOS" if MAC else "X11")
 
 
 def fail(msg):
@@ -38,13 +42,15 @@ out = sys.argv[1]
 root = tk.Tk()
 root.title("PixPilot e2e target")
 root.geometry("420x120+200+150")
-entry = tk.Entry(root, font=("DejaVu Sans", 14))
+entry = tk.Entry(root, font=("Helvetica", 14))
 entry.pack(fill="x", padx=20, pady=40)
 def done(_event=None):
     with open(out, "w", encoding="utf-8") as f:
         f.write(entry.get())
     root.after(200, root.destroy)
 entry.bind("<Return>", done)
+root.lift()
+root.attributes("-topmost", True)
 root.after(60000, root.destroy)
 root.mainloop()
 """
@@ -106,10 +112,12 @@ def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("PIXPILOT_TEST_DISPOSABLE") != "1":
         fail("refusing to send real input outside the disposable CI display")
     if len(sys.argv) != 2:
-        fail("usage: linux_e2e.py <PixPilot binary>")
+        fail("usage: desktop_e2e.py <PixPilot binary>")
     exe = os.path.abspath(sys.argv[1])
     state = tempfile.mkdtemp(prefix="pixpilot-e2e-")
-    env = dict(os.environ, XDG_STATE_HOME=state)
+    # Isolated consent state: `~/Library/Application Support` on macOS,
+    # `$XDG_STATE_HOME` on Linux.
+    env = dict(os.environ, HOME=state) if MAC else dict(os.environ, XDG_STATE_HOME=state)
     out_file = os.path.join(state, "typed.txt")
 
     app = subprocess.Popen([sys.executable, "-c", TK_APP, out_file])
@@ -149,9 +157,27 @@ def main():
 
         mcp.call("set_cursor", {"name": "E2E", "color": "teal"})
 
-        wins = json.loads(text_of(mcp.call("windows")))["windows"]
-        print("windows:", [(w["title"], w["x"], w["y"], w["width"], w["height"]) for w in wins])
-        target = next((w for w in wins if w["title"] == "PixPilot e2e target"), None)
+        def find_target(wins):
+            # macOS hides window titles without Screen Recording; the id
+            # carries the owner pid either way (`mac:<number>:<pid>`).
+            return next(
+                (
+                    w
+                    for w in wins
+                    if w["title"] == "PixPilot e2e target"
+                    or (MAC and w["id"].endswith(":%d" % app.pid) and w["width"] > 100)
+                ),
+                None,
+            )
+
+        deadline = time.time() + 20
+        while True:
+            wins = json.loads(text_of(mcp.call("windows")))["windows"]
+            target = find_target(wins)
+            if target is not None or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        print("windows:", [(w["id"], w["title"], w["x"], w["y"], w["width"], w["height"]) for w in wins])
         if target is None:
             fail("the Tk window is missing from `windows`")
 
@@ -163,7 +189,7 @@ def main():
         cx = target["x"] + target["width"] // 2
         cy = target["y"] + target["height"] // 2
         mcp.call("click", {"x": cx, "y": cy})
-        time.sleep(0.3)
+        time.sleep(0.8 if MAC else 0.3)
         mcp.call("type_text", {"text": TYPED})
         time.sleep(0.3)
         mcp.call("press_key", {"key": "enter"})

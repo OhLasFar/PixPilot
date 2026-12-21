@@ -58,6 +58,17 @@ ashpd = { version = "0.14", default-features = false, features = [
 ] }
 futures-util = { version = "0.3", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS backend: CoreGraphics events and window list, AppKit windows for
+# the banner and the agent cursor, clipboard text, name-tag font.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+arboard = { version = "3", default-features = false }
+fontdue = "0.9"
+
 [target.'cfg(windows)'.dependencies]
 # Local consent UI: WebView2 host adapted from PixTray's webhost.rs.
 # Tray icon: same crate as PixTray.

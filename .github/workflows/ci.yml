@@ -55,7 +55,7 @@ jobs:
           sleep 2
           openbox &
           sleep 2
-          timeout 120 python3 scripts/linux_e2e.py target/debug/PixPilot
+          timeout 120 python3 scripts/desktop_e2e.py target/debug/PixPilot
       - name: Wayland portal end to end (mock xdg-desktop-portal)
         env:
           PIXPILOT_TEST_DISPOSABLE: "1"
@@ -65,3 +65,33 @@ jobs:
           sudo apt-get install -yq --no-install-recommends dbus dbus-bin python3-dbus python3-gi
           pgrep -x Xvfb >/dev/null || { Xvfb :99 -screen 0 1280x800x24 & sleep 2; }
           timeout 180 dbus-run-session -- sh -c 'python3 scripts/mock_portal.py & sleep 2; python3 scripts/wayland_e2e.py target/debug/PixPilot'
+
+  macos:
+    name: check (macos)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --target x86_64-apple-darwin --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked
+      - name: MCP smoke test (disabled server must deny input)
+        shell: pwsh
+        run: ./scripts/mcp_smoke.ps1 -Exe target/debug/PixPilot
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Desktop end to end (runner desktop)
+        timeout-minutes: 3
+        env:
+          PIXPILOT_TEST_DISPOSABLE: "1"
+        run: python3 scripts/desktop_e2e.py target/debug/PixPilot

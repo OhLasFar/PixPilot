@@ -14,9 +14,6 @@
     clippy::case_sensitive_file_extension_comparisons
 )]
 
-use std::path::Path;
-use std::sync::OnceLock;
-
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt as _, Window};
@@ -116,99 +113,9 @@ pub fn char_keysym(c: char) -> u32 {
     }
 }
 
-// ---- name-tag font ----------------------------------------------------------
-
-/// Bold sans fonts commonly installed on Linux desktops.
-const FONT_CANDIDATES: [&str; 10] = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-    "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
-];
-
-fn font() -> Option<&'static fontdue::Font> {
-    static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        let path = FONT_CANDIDATES
-            .iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .map(Path::to_path_buf)
-            .or_else(|| find_font(Path::new("/usr/share/fonts"), 0))?;
-        let bytes = std::fs::read(path).ok()?;
-        fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
-    })
-    .as_ref()
-}
-
-/// Any `*Sans*Bold*.ttf` under `dir` (bounded depth).
-fn find_font(dir: &Path, depth: u32) -> Option<std::path::PathBuf> {
-    if depth > 4 {
-        return None;
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut dirs = Vec::new();
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            dirs.push(p);
-        } else if let Some(name) = p.file_name().and_then(|n| n.to_str())
-            && name.ends_with(".ttf")
-            && name.contains("Sans")
-            && name.contains("Bold")
-            && !name.contains("Mono")
-        {
-            return Some(p);
-        }
-    }
-    dirs.into_iter().find_map(|d| find_font(&d, depth + 1))
-}
-
-/// Grayscale coverage of `text` at `px` pixels, or `None` without a
-/// usable system font (the tag then shows no text).
+/// Grayscale coverage of `text` at `px` pixels (shared rasterizer).
 pub fn label(text: &str, px: f32) -> Option<Label> {
-    let font = font()?;
-    let line = font.horizontal_line_metrics(px)?;
-    let glyphs: Vec<_> = text.chars().map(|c| font.rasterize(c, px)).collect();
-    let width: f32 = glyphs.iter().map(|(m, _)| m.advance_width).sum();
-    // Small positive pixel sizes: the casts are exact enough.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let (w, h) = (
-        width.ceil().max(1.0) as usize,
-        (line.ascent - line.descent).ceil().max(1.0) as usize,
-    );
-    let mut coverage = vec![0u8; w * h];
-    let mut pen = 0.0f32;
-    for (m, bitmap) in &glyphs {
-        // Glyph origin: pen position, baseline at `ascent`.
-        #[allow(clippy::cast_possible_truncation)]
-        let gx = (pen.round() as i32) + m.xmin;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let gy = (line.ascent.round() as i32) - (m.height as i32 + m.ymin);
-        for row in 0..m.height {
-            for col in 0..m.width {
-                #[allow(clippy::cast_possible_wrap)]
-                let (x, y) = (gx + col as i32, gy + row as i32);
-                #[allow(clippy::cast_sign_loss)]
-                if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-                    let dst = y as usize * w + x as usize;
-                    coverage[dst] = coverage[dst].max(bitmap[row * m.width + col]);
-                }
-            }
-        }
-        pen += m.advance_width;
-    }
-    Some(Label {
-        width: u32::try_from(w).ok()?,
-        height: u32::try_from(h).ok()?,
-        coverage,
-    })
+    crate::raster::label(text, px)
 }
 
 /// Display scale from the usual toolkit variables (1.0 by default).

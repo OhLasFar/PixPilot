@@ -611,45 +611,7 @@ impl Drop for Injector<'_> {
     }
 }
 
-/// Integer HiDPI factor between a screenshot and the logical layout.
-#[must_use]
-pub fn hidpi_factor(image: (u32, u32), logical: (u32, u32)) -> Option<u32> {
-    let (iw, ih) = image;
-    let (lw, lh) = logical;
-    if lw == 0 || lh == 0 || iw <= lw || iw % lw != 0 {
-        return None;
-    }
-    let k = iw / lw;
-    (k >= 2 && ih == lh * k).then_some(k)
-}
-
-/// Box-filter an RGBA image down by an integer factor `k`.
-#[must_use]
-#[allow(clippy::many_single_char_names)]
-pub fn downscale_rgba(rgba: &[u8], w: u32, h: u32, k: u32) -> (Vec<u8>, u32, u32) {
-    let (ow, oh) = (w / k, h / k);
-    let (w, k) = (w as usize, k as usize);
-    let mut out = vec![0u8; ow as usize * oh as usize * 4];
-    let n = u32::try_from(k * k).unwrap_or(1);
-    for oy in 0..oh as usize {
-        for ox in 0..ow as usize {
-            let mut acc = [0u32; 4];
-            for dy in 0..k {
-                for dx in 0..k {
-                    let i = ((oy * k + dy) * w + ox * k + dx) * 4;
-                    for c in 0..4 {
-                        acc[c] += u32::from(rgba[i + c]);
-                    }
-                }
-            }
-            let o = (oy * ow as usize + ox) * 4;
-            for c in 0..4 {
-                out[o + c] = u8::try_from(acc[c] / n).unwrap_or(u8::MAX);
-            }
-        }
-    }
-    (out, ow, oh)
-}
+pub use crate::raster::{downscale_rgba, hidpi_factor};
 
 #[cfg(test)]
 mod tests {
@@ -692,18 +654,5 @@ mod tests {
         );
         assert_eq!(file_path("https://example.com/a.png"), None);
         assert_eq!(file_path("file:///tmp/bad%zz"), None);
-    }
-
-    #[test]
-    fn hidpi_screenshots_scale_back_to_logical_pixels() {
-        assert_eq!(hidpi_factor((3840, 2160), (1920, 1080)), Some(2));
-        assert_eq!(hidpi_factor((1920, 1080), (1920, 1080)), None);
-        assert_eq!(hidpi_factor((2880, 1620), (1920, 1080)), None);
-        let px = [
-            0, 0, 0, 255, 200, 100, 40, 255, 0, 0, 0, 255, 200, 100, 40, 255,
-        ];
-        let (out, w, h) = downscale_rgba(&px, 2, 2, 2);
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(out, vec![100, 50, 20, 255]);
     }
 }

@@ -1,15 +1,15 @@
-//! The hidden agent desktop is Windows-only for now: on Linux the agent
-//! always works on the user's X11 screen.
+//! The hidden agent desktop is Windows-only for now: on Linux and macOS
+//! the agent always works on the user's screen.
 
-const UNSUPPORTED: &str = "UNSUPPORTED_ON_PLATFORM: the agent desktop is not available on Linux yet; the agent works on your screen";
+const UNSUPPORTED: &str = "UNSUPPORTED_ON_PLATFORM: the agent desktop is only available on Windows for now; the agent works on your screen";
 
-/// Never active on Linux.
+/// Never active outside Windows.
 #[must_use]
 pub fn active() -> bool {
     false
 }
 
-/// Only `user` is accepted on Linux.
+/// Only `user` is accepted outside Windows.
 pub fn set_active(agent: bool) -> Result<(), String> {
     if agent {
         Err(UNSUPPORTED.to_owned())
