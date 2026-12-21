@@ -41,6 +41,13 @@ tempfile = "3"
 [build-dependencies]
 winresource = "0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11 backend: pure-Rust protocol (XTest input, RandR monitors, Shape
+# click-through), clipboard selections and the name-tag font rasterizer.
+x11rb = { version = "0.13", features = ["xtest", "randr", "shape"] }
+arboard = { version = "3", default-features = false }
+fontdue = "0.9"
+
 [target.'cfg(windows)'.dependencies]
 # Local consent UI: WebView2 host adapted from PixTray's webhost.rs.
 # Tray icon: same crate as PixTray.

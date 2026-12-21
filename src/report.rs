@@ -111,10 +111,29 @@ pub fn build(
 
 /// The system line of a bug report.
 fn os_version() -> String {
-    if cfg!(target_os = "windows") {
-        return windows_version();
+    #[cfg(target_os = "windows")]
+    {
+        windows_version()
     }
-    std::env::consts::OS.to_string()
+    #[cfg(not(target_os = "windows"))]
+    {
+        linux_version()
+    }
+}
+
+/// `PRETTY_NAME` from `/etc/os-release` plus the session type.
+#[cfg(not(target_os = "windows"))]
+fn linux_version() -> String {
+    let name = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                .map(|v| v.trim_matches('"').to_owned())
+        })
+        .unwrap_or_else(|| std::env::consts::OS.to_owned());
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "x11".into());
+    format!("{name} ({session})")
 }
 
 /// "Windows 11 24H2 (build 26200)" from the registry, without a console.
@@ -222,7 +241,7 @@ mod tests {
             "9.9",
             &json!({
                 "title": "click lands on the wrong monitor",
-                "what_happened": format!("move_mouse used {}\\secret", std::env::var_os("USERPROFILE").unwrap_or_default().to_string_lossy()),
+                "what_happened": format!("move_mouse used {}/secret", user_home().map(|h| h.0).unwrap_or_default()),
                 "agent": "Devin",
                 "model": "swe-2",
             }),

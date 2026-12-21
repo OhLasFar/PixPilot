@@ -88,9 +88,17 @@ enum Disk {
 /// control files a sibling process drops for the resident.
 #[must_use]
 pub fn session_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("PixPilot")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // `$XDG_STATE_HOME`, else `~/.local/state`.
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+        });
+    base.unwrap_or_else(std::env::temp_dir).join("PixPilot")
 }
 
 /// Authorization state shared through the `session.json` file between
@@ -164,13 +172,23 @@ impl SessionManager {
     }
 
     /// A generation unique across processes and granting acts: the unix
-    /// millisecond stamp carries this process's id in the low bits.
+    /// millisecond stamp carries this process's id in the low bits, and
+    /// two grants in the same millisecond still get distinct values
+    /// (a revoke + regrant must never revive a captured grant).
     fn new_generation() -> u64 {
+        static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
         let ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX >> 8));
         let pid = u8::try_from(std::process::id() & 0xFF).unwrap_or(0);
-        (ms << 8) | u64::from(pid)
+        let stamp = (ms << 8) | u64::from(pid);
+        let mut last = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Bump by 256 so the pid stays in the low bits.
+        let generation = stamp.max(last.saturating_add(256));
+        *last = generation;
+        generation
     }
 
     /// Grant consent to the whole desktop, until stopped.

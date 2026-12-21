@@ -12,10 +12,16 @@
 //! - [`motion`]: arced, Fitts-timed glides, click squish + ripple, idle
 //!   float (pure).
 //! - [`paint`]: tiny-skia frame painter (pure).
-//! - `overlay`: the Win32 click-through window and its thread.
+//! - [`anim`]: the platform-neutral animation loop.
+//! - `overlay`: the click-through window and its thread (Win32 layered
+//!   window, or an X11 ARGB override-redirect window on Linux).
 
+pub mod anim;
 pub mod motion;
 #[cfg(target_os = "windows")]
+mod overlay;
+#[cfg(target_os = "linux")]
+#[path = "cursor/overlay_x11.rs"]
 mod overlay;
 pub mod paint;
 
@@ -193,8 +199,8 @@ pub fn resolve(client: &str, req: &Request, prefs: &Prefs) -> Identity {
 struct Inner {
     client: String,
     request: Request,
-    #[cfg(target_os = "windows")]
-    tx: Option<std::sync::mpsc::Sender<overlay::Cmd>>,
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    tx: Option<std::sync::mpsc::Sender<anim::Cmd>>,
 }
 
 static INNER: Mutex<Option<Inner>> = Mutex::new(None);
@@ -266,11 +272,11 @@ pub fn virtual_pose() -> Option<VirtualPose> {
 /// The tinted name-tag label for `id` at `scale` (for the viewer).
 #[must_use]
 pub fn label_pixmap(id: &Identity, scale: f32) -> Option<tiny_skia::Pixmap> {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         overlay::label(&id.name, scale).and_then(|l| paint::tint_label(&l, id.color.on()))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (id, scale);
         None
@@ -286,7 +292,7 @@ fn with_inner<T>(f: impl FnOnce(&mut Inner) -> T) -> Option<T> {
     let inner = guard.get_or_insert_with(|| Inner {
         client: String::new(),
         request: Request::default(),
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         tx: None,
     });
     Some(f(inner))
@@ -332,16 +338,23 @@ pub fn configure(req: Request) -> Identity {
     identity()
 }
 
+/// Run `f` (a screen capture) with the agent cursor out of the picture.
+/// Windows excludes it from captures already; X11 unmaps it briefly.
+#[cfg(target_os = "linux")]
+pub fn hidden_for_capture<T>(f: impl FnOnce() -> T) -> T {
+    overlay::hidden_for_capture(f)
+}
+
 /// Whether full-desktop pointer actions put the user's pointer back.
 #[must_use]
 pub fn preserve_pointer() -> bool {
     Prefs::load().preserve_pointer.unwrap_or(true)
 }
 
-#[cfg(target_os = "windows")]
-fn look() -> overlay::Look {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn look() -> anim::Look {
     let id = identity();
-    overlay::Look {
+    anim::Look {
         name: id.name,
         color: id.color,
         style: id.style,
@@ -350,8 +363,8 @@ fn look() -> overlay::Look {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn send(cmd: overlay::Cmd) {
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn send(cmd: anim::Cmd) {
     if !active() {
         return;
     }
@@ -366,21 +379,21 @@ fn send(cmd: overlay::Cmd) {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn push_look() {
     let running = with_inner(|i| i.tx.is_some()).unwrap_or(false);
     if running {
-        send(overlay::Cmd::Look(look()));
+        send(anim::Cmd::Look(look()));
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn push_look() {}
 
 /// Glide to a screen point and return once it has landed (bounded).
 /// Returns at once when the cursor is off.
 pub fn glide_to(x: i32, y: i32) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         if is_virtual() {
             record(Some((x, y)), false);
@@ -392,25 +405,25 @@ pub fn glide_to(x: i32, y: i32) {
         let (tx, rx) = std::sync::mpsc::channel();
         // Pixel coordinates are far inside f32's exact integer range.
         #[allow(clippy::cast_precision_loss)]
-        send(overlay::Cmd::Glide((x as f32, y as f32), Some(tx)));
+        send(anim::Cmd::Glide((x as f32, y as f32), Some(tx)));
         let _ = rx.recv_timeout(ARRIVAL_CAP);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = (x, y);
 }
 
 /// Start a glide without waiting (the drag follows its own path).
 pub fn glide_async(x: i32, y: i32) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         if is_virtual() {
             record(Some((x, y)), false);
             return;
         }
         #[allow(clippy::cast_precision_loss)]
-        send(overlay::Cmd::Glide((x as f32, y as f32), None));
+        send(anim::Cmd::Glide((x as f32, y as f32), None));
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = (x, y);
 }
 
@@ -420,8 +433,8 @@ pub fn click() {
         record(None, true);
         return;
     }
-    #[cfg(target_os = "windows")]
-    send(overlay::Cmd::Click);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    send(anim::Cmd::Click);
 }
 
 /// Typing feedback: a soft pulse and the name tag.
@@ -430,28 +443,28 @@ pub fn typing() {
         record(None, false);
         return;
     }
-    #[cfg(target_os = "windows")]
-    send(overlay::Cmd::Type);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    send(anim::Cmd::Type);
 }
 
 /// The grant ended: fade the cursor out (the thread stays for reuse).
 pub fn hide() {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let running = with_inner(|i| i.tx.is_some()).unwrap_or(false);
         if running {
-            let _ = with_inner(|i| i.tx.as_ref().map(|tx| tx.send(overlay::Cmd::Hide)));
+            let _ = with_inner(|i| i.tx.as_ref().map(|tx| tx.send(anim::Cmd::Hide)));
         }
     }
 }
 
 /// Stop the overlay thread (process exit).
 pub fn shutdown() {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let _ = with_inner(|i| {
             if let Some(tx) = i.tx.take() {
-                let _ = tx.send(overlay::Cmd::Quit);
+                let _ = tx.send(anim::Cmd::Quit);
             }
         });
     }

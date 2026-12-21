@@ -526,7 +526,8 @@ fn agent_target(action: &Action) -> Result<input::MessageTarget, (String, String
 fn desktop_state() -> Value {
     json!({
         "active": if crate::agentdesk::active() { "agent" } else { "user" },
-        "available": ["user", "agent"],
+        // The hidden agent desktop is Windows-only for now.
+        "available": if cfg!(target_os = "windows") { json!(["user", "agent"]) } else { json!(["user"]) },
         "shown": crate::agentdesk::shown(),
     })
 }
@@ -1589,7 +1590,12 @@ mod tests {
 
     #[test]
     fn clipboard_files_requires_absolute_paths() {
-        assert!(paths_arg(&json!({"paths": ["C:/tmp/a.txt"]})).is_ok());
+        let absolute = if cfg!(windows) {
+            "C:/tmp/a.txt"
+        } else {
+            "/tmp/a.txt"
+        };
+        assert!(paths_arg(&json!({"paths": [absolute]})).is_ok());
         assert!(paths_arg(&json!({"paths": ["tmp/a.txt"]})).is_err());
         assert!(paths_arg(&json!({"paths": []})).is_err());
     }

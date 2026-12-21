@@ -1,6 +1,6 @@
 //! `PixPilot`: an optional companion to
 //! [PixTray](https://github.com/OhLasFar/pixtray) for explicitly
-//! user-authorized agent input control on Windows.
+//! user-authorized agent input control on Windows and Linux (X11).
 //!
 //! - [`session`]: the consent state shared through `session.json`,
 //!   disabled by default, always a whole-desktop grant until stop.
@@ -31,13 +31,12 @@ pub mod agentdesk;
 pub mod control;
 #[cfg(target_os = "windows")]
 pub mod desktop_data;
-#[cfg(target_os = "windows")]
 pub mod fx;
 #[cfg(target_os = "windows")]
 pub mod input;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod mcp;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod report;
 #[cfg(target_os = "windows")]
 pub mod returnbar;
@@ -45,5 +44,28 @@ pub mod returnbar;
 pub mod viewer;
 #[cfg(target_os = "windows")]
 pub mod webhost;
+
+// Linux (X11): same module names and contracts as on Windows, so the
+// MCP server is shared. See `src/linux/`.
+#[cfg(target_os = "linux")]
+#[path = "linux/agentdesk.rs"]
+pub mod agentdesk;
+#[cfg(target_os = "linux")]
+#[path = "linux/control.rs"]
+pub mod control;
+#[cfg(target_os = "linux")]
+#[path = "linux/desktop_data.rs"]
+pub mod desktop_data;
+#[cfg(target_os = "linux")]
+#[path = "linux/input.rs"]
+pub mod input;
+#[cfg(target_os = "linux")]
+#[path = "linux/viewer.rs"]
+pub mod viewer;
+#[cfg(target_os = "linux")]
+pub mod linux {
+    //! Shared X11 plumbing for the Linux modules.
+    pub mod x11;
+}
 
 pub use session::{ActiveGrant, Denial, GrantScope, SessionManager};
