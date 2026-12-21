@@ -205,7 +205,17 @@ pub fn windows() -> Vec<WinInfo> {
         unsafe { &*CFRetained::as_ptr(&list).as_ptr().cast::<NSArray<_>>() };
     let _: &CFArray = &list;
     let mut out = Vec::new();
+    let debug = std::env::var_os("PIXPILOT_DEBUG_WINDOWS").is_some();
     for dict in arr {
+        if debug {
+            eprintln!(
+                "window: layer={:?} pid={:?} owner={:?} name={:?}",
+                number(&dict, "kCGWindowLayer"),
+                number(&dict, "kCGWindowOwnerPID"),
+                text(&dict, "kCGWindowOwnerName"),
+                text(&dict, "kCGWindowName"),
+            );
+        }
         if number(&dict, "kCGWindowLayer") != Some(0.0) {
             continue;
         }

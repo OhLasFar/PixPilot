@@ -157,19 +157,27 @@ def main():
 
         mcp.call("set_cursor", {"name": "E2E", "color": "teal"})
 
-        wins = json.loads(text_of(mcp.call("windows")))["windows"]
-        print("windows:", [(w["title"], w["x"], w["y"], w["width"], w["height"]) for w in wins])
-        # macOS hides window titles without Screen Recording; the id
-        # carries the owner pid either way (`mac:<number>:<pid>`).
-        target = next(
-            (
-                w
-                for w in wins
-                if w["title"] == "PixPilot e2e target"
-                or (MAC and w["id"].endswith(":%d" % app.pid) and w["width"] > 100)
-            ),
-            None,
-        )
+        def find_target(wins):
+            # macOS hides window titles without Screen Recording; the id
+            # carries the owner pid either way (`mac:<number>:<pid>`).
+            return next(
+                (
+                    w
+                    for w in wins
+                    if w["title"] == "PixPilot e2e target"
+                    or (MAC and w["id"].endswith(":%d" % app.pid) and w["width"] > 100)
+                ),
+                None,
+            )
+
+        deadline = time.time() + 20
+        while True:
+            wins = json.loads(text_of(mcp.call("windows")))["windows"]
+            target = find_target(wins)
+            if target is not None or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        print("windows:", [(w["id"], w["title"], w["x"], w["y"], w["width"], w["height"]) for w in wins])
         if target is None:
             fail("the Tk window is missing from `windows`")
 
