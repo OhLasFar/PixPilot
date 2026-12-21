@@ -241,7 +241,7 @@ mod tests {
             "9.9",
             &json!({
                 "title": "click lands on the wrong monitor",
-                "what_happened": format!("move_mouse used {}\\secret", std::env::var_os("USERPROFILE").unwrap_or_default().to_string_lossy()),
+                "what_happened": format!("move_mouse used {}/secret", user_home().map(|h| h.0).unwrap_or_default()),
                 "agent": "Devin",
                 "model": "swe-2",
             }),
