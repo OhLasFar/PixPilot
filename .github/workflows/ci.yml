@@ -56,3 +56,12 @@ jobs:
           openbox &
           sleep 2
           timeout 120 python3 scripts/linux_e2e.py target/debug/PixPilot
+      - name: Wayland portal end to end (mock xdg-desktop-portal)
+        env:
+          PIXPILOT_TEST_DISPOSABLE: "1"
+          DISPLAY: ":99"
+          MOCK_LOG: /tmp/mock_portal.log
+        run: |
+          sudo apt-get install -yq --no-install-recommends dbus dbus-bin python3-dbus python3-gi
+          pgrep -x Xvfb >/dev/null || { Xvfb :99 -screen 0 1280x800x24 & sleep 2; }
+          timeout 180 dbus-run-session -- sh -c 'python3 scripts/mock_portal.py & sleep 2; python3 scripts/wayland_e2e.py target/debug/PixPilot'

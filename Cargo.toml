@@ -47,6 +47,16 @@ winresource = "0.1"
 x11rb = { version = "0.13", features = ["xtest", "randr", "shape"] }
 arboard = { version = "3", default-features = false }
 fontdue = "0.9"
+# Wayland backend: XDG desktop portals over D-Bus (RemoteDesktop +
+# ScreenCast for input, Screenshot, GlobalShortcuts for the stop key).
+ashpd = { version = "0.14", default-features = false, features = [
+    "tokio",
+    "remote_desktop",
+    "screencast",
+    "screenshot",
+    "global_shortcuts",
+] }
+futures-util = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Local consent UI: WebView2 host adapted from PixTray's webhost.rs.

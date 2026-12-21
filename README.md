@@ -2,13 +2,13 @@
 
 An optional, standalone companion to [PixTray](https://github.com/OhLasFar/pixtray)
 for explicitly user-authorized agent mouse and keyboard control on Windows
-and Linux (X11).
+and Linux (X11 and Wayland).
 PixTray gives agents eyes only: it never clicks and never types. PixPilot is
 the separate, opt-in project that adds hands, strictly behind a single local
 toggle covering the whole desktop, always until the user stops it.
 
 Windows x64 with the Microsoft Edge WebView2 Runtime. Interface in English
-and French. Linux x64 on an X11 session (see [Linux](#linux-x11)).
+and French. Linux x64 on X11 or Wayland (see [Linux](#linux-x11-and-wayland)).
 [Download the latest release](https://github.com/OhLasFar/PixPilot/releases/latest).
 
 ## Consent model
@@ -205,7 +205,7 @@ posted messages (Chromium-family windows and games often ignore them),
 UIPI still filters messages into elevated apps, and success means
 "posted", not "the app reacted" - verify with a screenshot.
 
-## Linux (X11)
+## Linux (X11 and Wayland)
 
 The Linux build speaks X11 directly (no libX11 needed): XTest for input,
 RandR for monitors, an override-redirect click-through window for the
@@ -221,10 +221,35 @@ tar xzf PixPilot-vX.Y.Z-linux-x64.tar.gz
 Agent config: `{"command": "/path/to/PixPilot", "args": ["mcp"]}`. State
 lives in `$XDG_STATE_HOME/PixPilot` (default `~/.local/state/PixPilot`).
 
-Differences from Windows, for now:
+### Wayland
 
-- X11 sessions only. Under Wayland only XWayland apps can be reached,
-  so pick an "on Xorg" session at login.
+Under Wayland (GNOME, KDE Plasma and other desktops with
+xdg-desktop-portal) PixPilot goes through the desktop portals, the only
+sanctioned way to drive a Wayland desktop:
+
+- **Input**: the RemoteDesktop portal. The first agent action after you
+  arm PixPilot opens the system's "allow remote control" dialog: pick
+  the monitors the agent may use. The choice is remembered (restore
+  token in `~/.local/state/PixPilot/portal.token`, private), so later
+  sessions start without asking until you revoke it in the desktop
+  settings. The remote session closes the moment consent ends, and the
+  desktop's own remote-control indicator stops it too.
+- **Screenshot**: the Screenshot portal (some desktops ask once). HiDPI
+  captures are scaled back to logical pixels so they match the input
+  coordinates.
+- **Emergency stop**: Ctrl+Alt+F10 through the GlobalShortcuts portal
+  (KDE, GNOME 48+); the desktop may ask you to confirm or pick another
+  chord. Without that portal, stop from the banner, the `stop` tool or
+  the desktop's remote-control indicator.
+- The banner and the agent cursor are drawn through XWayland.
+- `PIXPILOT_BACKEND=x11` forces the X11 path (XWayland apps only),
+  `PIXPILOT_BACKEND=portal` the portal path.
+
+Wayland limits: the pointer is not put back after an action (Wayland
+does not let apps read it), held modifiers cannot be detected before an
+action, and `windows` only lists XWayland windows.
+
+Differences from Windows, for now:
 - No tray icon or control window: arm with `PixPilot arm` (or from
   PixTray). The banner, Ctrl+Alt+F10 and the `stop` tool work as on
   Windows.

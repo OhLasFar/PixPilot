@@ -76,10 +76,58 @@ pub fn write_files(_paths: &[String], authorized: &dyn Fn() -> bool) -> Result<(
     ))
 }
 
+/// Wayland: the Screenshot portal. A `HiDPI` capture is scaled back to
+/// logical pixels so its coordinates match the input tools.
+fn portal_screenshot(authorized: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+    let png = crate::cursor::hidden_for_capture(crate::linux::portal::screenshot)?;
+    require(authorized)?;
+    let logical = x11::connect().ok().and_then(|(conn, root)| {
+        let g = conn.get_geometry(root).ok()?.reply().ok()?;
+        Some((u32::from(g.width), u32::from(g.height)))
+    });
+    let png = match logical {
+        Some(l) => downscale_png(&png, l).unwrap_or(png),
+        None => png,
+    };
+    require(authorized)?;
+    Ok(png)
+}
+
+/// Re-encode `png` at logical size when it is an integer `HiDPI` multiple.
+fn downscale_png(png: &[u8], logical: (u32, u32)) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let k = crate::linux::portal::hidpi_factor((info.width, info.height), logical)?;
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .chunks_exact(3)
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    let (small, w, h) = crate::linux::portal::downscale_rgba(&rgba, info.width, info.height, k);
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(&small).ok()?;
+    }
+    Some(out)
+}
+
 /// Capture the whole X11 screen (every monitor) as one PNG. The agent
 /// cursor is hidden for the capture unless the user shows it.
 pub fn screenshot(authorized: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
     require(authorized)?;
+    if crate::linux::portal::active() {
+        return portal_screenshot(authorized);
+    }
     let (conn, root) = x11::connect()?;
     let geo = conn
         .get_geometry(root)
