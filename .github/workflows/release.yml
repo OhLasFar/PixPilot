@@ -1,8 +1,8 @@
 name: Release
 
-# Pushing a tag `v*` builds the Windows release on GitHub and opens a
-# DRAFT GitHub Release with every artifact: the exe, the portable zip,
-# the Inno Setup installer, SHA256SUMS.txt and THIRD_PARTY_LICENSES.html.
+# Pushing a tag `v*` builds the Windows and Linux releases on GitHub and
+# opens a DRAFT GitHub Release with every artifact: the exe, the portable
+# zip, the Inno Setup installer, the Linux tarball, SHA256SUMS.txt and THIRD_PARTY_LICENSES.html.
 # The tag must match Cargo.toml's version exactly (`v<version>`). Tags
 # with a `-` (v0.1.0-beta.1) become pre-releases. Tag a commit only once
 # its CI is green.
@@ -31,8 +31,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  linux:
+    name: build (linux x64, X11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name="PixPilot-v$ver-linux-x64"
+          mkdir -p "dist/$name"
+          cp target/release/PixPilot LICENSE README.md THIRD_PARTY_NOTICES.txt "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/
+
   windows:
     name: build + draft release (windows x64)
+    needs: linux
     runs-on: windows-latest
     permissions:
       contents: write # create the draft release
@@ -180,6 +205,12 @@ jobs:
           if (Test-Path $installed) { throw "installed exe still present after uninstall" }
           "Installer smoke PASS in $dir"
 
+      - name: Linux archive
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-dist
+          path: dist/
+
       - name: Checksums and notes
         shell: pwsh
         run: |
@@ -197,7 +228,8 @@ jobs:
           # PixPilot $tag
 
           Optional standalone companion to PixTray for explicitly
-          user-authorized agent input control on Windows. Consent is a
+          user-authorized agent input control on Windows and Linux
+          (X11). Consent is a
           single local toggle: the whole desktop, always until stopped,
           revocable at any moment with Ctrl+Alt+F10 or the pink banner,
           and never granted automatically.
@@ -226,7 +258,9 @@ jobs:
           Artifacts: ``PixPilot.exe`` (portable exe), the
           ``PixPilot-$tag-windows-x64.zip`` portable archive,
           ``PixPilot-setup-$tag.exe`` (per-user installer, no admin
-          rights), ``SHA256SUMS.txt`` and ``THIRD_PARTY_LICENSES.html``.
+          rights), ``PixPilot-$tag-linux-x64.tar.gz`` (Linux X11 binary,
+          see the README's Linux section), ``SHA256SUMS.txt`` and
+          ``THIRD_PARTY_LICENSES.html``.
 
           ## All changes
 

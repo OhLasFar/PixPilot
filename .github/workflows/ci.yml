@@ -28,3 +28,31 @@ jobs:
       - name: MCP smoke test (disabled server must deny input)
         shell: pwsh
         run: ./scripts/mcp_smoke.ps1 -Exe target/debug/PixPilot.exe
+
+  linux:
+    name: check (linux x11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked
+      - name: X11 end to end (Xvfb + openbox)
+        env:
+          PIXPILOT_TEST_DISPOSABLE: "1"
+          DISPLAY: ":99"
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xvfb openbox python3-tk fonts-dejavu-core
+          Xvfb :99 -screen 0 1280x800x24 &
+          sleep 2
+          openbox &
+          sleep 2
+          timeout 120 python3 scripts/linux_e2e.py target/debug/PixPilot

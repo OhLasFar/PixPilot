@@ -88,9 +88,17 @@ enum Disk {
 /// control files a sibling process drops for the resident.
 #[must_use]
 pub fn session_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("PixPilot")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // `$XDG_STATE_HOME`, else `~/.local/state`.
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state"))
+        });
+    base.unwrap_or_else(std::env::temp_dir).join("PixPilot")
 }
 
 /// Authorization state shared through the `session.json` file between

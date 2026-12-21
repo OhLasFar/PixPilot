@@ -1,13 +1,15 @@
 # PixPilot
 
 An optional, standalone companion to [PixTray](https://github.com/OhLasFar/pixtray)
-for explicitly user-authorized agent mouse and keyboard control on Windows.
+for explicitly user-authorized agent mouse and keyboard control on Windows
+and Linux (X11).
 PixTray gives agents eyes only: it never clicks and never types. PixPilot is
 the separate, opt-in project that adds hands, strictly behind a single local
 toggle covering the whole desktop, always until the user stops it.
 
 Windows x64 with the Microsoft Edge WebView2 Runtime. Interface in English
-and French. [Download the latest Windows release](https://github.com/OhLasFar/PixPilot/releases/latest).
+and French. Linux x64 on an X11 session (see [Linux](#linux-x11)).
+[Download the latest release](https://github.com/OhLasFar/PixPilot/releases/latest).
 
 ## Consent model
 
@@ -202,6 +204,38 @@ Caveats of background delivery: applications choose whether to honor
 posted messages (Chromium-family windows and games often ignore them),
 UIPI still filters messages into elevated apps, and success means
 "posted", not "the app reacted" - verify with a screenshot.
+
+## Linux (X11)
+
+The Linux build speaks X11 directly (no libX11 needed): XTest for input,
+RandR for monitors, an override-redirect click-through window for the
+agent cursor. Same consent model, same MCP tools, same `arm | stop |
+state | quit` contract.
+
+```sh
+tar xzf PixPilot-vX.Y.Z-linux-x64.tar.gz
+./PixPilot-vX.Y.Z-linux-x64/PixPilot &        # holds Ctrl+Alt+F10, draws the banner
+./PixPilot-vX.Y.Z-linux-x64/PixPilot arm      # enable agent control
+```
+
+Agent config: `{"command": "/path/to/PixPilot", "args": ["mcp"]}`. State
+lives in `$XDG_STATE_HOME/PixPilot` (default `~/.local/state/PixPilot`).
+
+Differences from Windows, for now:
+
+- X11 sessions only. Under Wayland only XWayland apps can be reached,
+  so pick an "on Xorg" session at login.
+- No tray icon or control window: arm with `PixPilot arm` (or from
+  PixTray). The banner, Ctrl+Alt+F10 and the `stop` tool work as on
+  Windows.
+- `window` and `background` targets use real input at that window's
+  position (X11 apps refuse synthetic events): the pointer moves, then
+  comes back when `preserve_pointer` is on.
+- Not available yet: `elements`, the agent desktop (`use_desktop agent`,
+  `launch_app`) and `clipboard_files`; they return
+  `UNSUPPORTED_ON_PLATFORM`.
+- The agent cursor is hidden for the agent's own `screenshot`, but other
+  screen recorders see it. Without a compositor it has hard edges.
 
 ## Limitations
 
