@@ -64,7 +64,9 @@ pub mod input;
 pub mod viewer;
 #[cfg(target_os = "linux")]
 pub mod linux {
-    //! Shared X11 plumbing for the Linux modules.
+    //! Shared plumbing for the Linux modules: X11 (also `XWayland`) and the
+    //! Wayland desktop portals.
+    pub mod portal;
     pub mod x11;
 }
 

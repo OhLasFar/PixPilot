@@ -172,6 +172,10 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
     };
     let mut ui = match Ui::new(shared, mode) {
         Ok(ui) => ui,
+        Err(e) if crate::linux::portal::active() => {
+            eprintln!("PixPilot: {e}; running without the banner");
+            return run_without_x(shared, mode);
+        }
         Err(e) => {
             eprintln!("PixPilot: {e}");
             // Without a display there is no emergency stop: stay up for
@@ -192,6 +196,9 @@ struct Ui {
     conn: RustConnection,
     root: Window,
     hotkey: Option<(u8, File)>,
+    /// Wayland: the emergency-stop role, held through the portal
+    /// shortcut and the desktop's remote-control indicator.
+    portal_stop: Option<File>,
     fx: Option<File>,
     banner: Option<Banner>,
     side_left: bool,
@@ -213,14 +220,25 @@ impl Ui {
             conn,
             root,
             hotkey: None,
+            portal_stop: None,
             fx: None,
             banner: None,
             side_left: false,
         };
         if shared.interactive {
             ui.hotkey = ui.grab_hotkey();
+            if crate::linux::portal::active() {
+                // XWayland only sees keys sent to X11 windows: the stop
+                // key goes through the GlobalShortcuts portal instead.
+                if ui.hotkey.is_none() {
+                    ui.portal_stop = take_lock(HOTKEY_LOCK);
+                }
+                if ui.hotkey.is_some() || ui.portal_stop.is_some() {
+                    crate::linux::portal::bind_emergency_stop();
+                }
+            }
         }
-        let ok = ui.hotkey.is_some() || lock_held(HOTKEY_LOCK);
+        let ok = ui.hotkey.is_some() || ui.portal_stop.is_some() || lock_held(HOTKEY_LOCK);
         shared.hotkey_ok.store(ok, Ordering::SeqCst);
         if shared.interactive && !ok {
             eprintln!(
@@ -328,11 +346,13 @@ impl Ui {
 
     /// Session file -> banner + cursor visibility.
     fn refresh(&mut self) {
-        let hotkey_ok = self.hotkey.is_some() || lock_held(HOTKEY_LOCK);
+        let hotkey_ok =
+            self.hotkey.is_some() || self.portal_stop.is_some() || lock_held(HOTKEY_LOCK);
         self.shared.hotkey_ok.store(hotkey_ok, Ordering::SeqCst);
         let armed = self.armed();
         if !armed {
             crate::cursor::hide();
+            crate::linux::portal::close_session();
             self.fx = None;
             self.hide_banner();
             return;
@@ -495,8 +515,51 @@ impl Ui {
             let _ = self.conn.flush();
         }
         self.fx = None;
+        self.portal_stop = None;
+        crate::linux::portal::close_session();
         crate::state::drain_actions(&self.shared);
     }
+}
+
+/// Wayland without XWayland: no banner and no X11 cursor, but the same
+/// consent loop. The stop goes through the GlobalShortcuts portal, the
+/// desktop's remote-control indicator and the `stop` tool.
+fn run_without_x(shared: &Arc<Shared>, mode: Mode) -> i32 {
+    let stop = if shared.interactive {
+        take_lock(HOTKEY_LOCK)
+    } else {
+        None
+    };
+    if stop.is_some() {
+        crate::linux::portal::bind_emergency_stop();
+    }
+    let armed = || {
+        shared
+            .session
+            .lock()
+            .is_ok_and(|s| s.authorized(Instant::now()).is_some())
+    };
+    while !shared.quit.load(Ordering::SeqCst) {
+        if take_request(QUIT_REQUEST) && mode == Mode::Resident {
+            break;
+        }
+        shared
+            .hotkey_ok
+            .store(stop.is_some() || lock_held(HOTKEY_LOCK), Ordering::SeqCst);
+        if !armed() {
+            crate::cursor::hide();
+            crate::linux::portal::close_session();
+        }
+        std::thread::sleep(POLL);
+    }
+    if mode == Mode::Resident {
+        let _ = shared.session.lock().map(|mut s| s.revoke());
+    }
+    crate::cursor::shutdown();
+    crate::linux::portal::close_session();
+    crate::state::drain_actions(shared);
+    drop(stop);
+    0
 }
 
 /// The keycode that types `keysym` (first column), if any.

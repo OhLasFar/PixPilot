@@ -584,6 +584,9 @@ fn point_on_screen(x: i32, y: i32) -> Result<(), String> {
 /// `SendInput`): absolute screen coordinates.
 #[allow(clippy::needless_pass_by_value)] // same signature as on Windows
 pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<(), String> {
+    if crate::linux::portal::active() {
+        return perform_portal(&action, authorized);
+    }
     match &action {
         Action::Move(x, y) => {
             point_on_screen(*x, *y)?;
@@ -675,6 +678,82 @@ pub fn perform_desktop(action: Action, authorized: &dyn Fn() -> bool) -> Result<
             s.press(KEY_PRESS_EVENT, code(chord.key)?)?;
             s.release_all()?;
             s.sync()
+        }
+    }
+}
+
+/// Wayland: the same actions through the RemoteDesktop portal. The
+/// pointer cannot be read back on Wayland, so it stays where the action
+/// left it, and held modifiers cannot be detected beforehand.
+fn perform_portal(action: &Action, authorized: &dyn Fn() -> bool) -> Result<(), String> {
+    use crate::linux::portal::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, Injector};
+    match action {
+        Action::Move(x, y) => Injector::begin(authorized, ACTION_BUDGET)?.motion(*x, *y),
+        Action::Click(x, y, button) => {
+            let (detail, double) = button_of(button)?;
+            let code = match detail {
+                1 => BTN_LEFT,
+                2 => BTN_MIDDLE,
+                _ => BTN_RIGHT,
+            };
+            let mut s = Injector::begin(authorized, ACTION_BUDGET)?;
+            s.motion(*x, *y)?;
+            for i in 0..=u8::from(double) {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(DOUBLE_CLICK_GAP_MS));
+                }
+                s.press(Event::Button(code, true))?;
+                s.release_last()?;
+            }
+            Ok(())
+        }
+        Action::Drag(x1, y1, x2, y2) => {
+            let mut s = Injector::begin(authorized, DRAG_BUDGET)?;
+            s.motion(*x1, *y1)?;
+            s.press(Event::Button(BTN_LEFT, true))?;
+            let dist = f64::from((x2 - x1).abs().max((y2 - y1).abs()));
+            // Bounded step count: 2..=60.
+            #[allow(clippy::cast_possible_truncation)]
+            let steps = ((dist / 20.0).ceil() as i32).clamp(2, 60);
+            for i in 1..=steps {
+                std::thread::sleep(Duration::from_millis(DRAG_STEP_MS));
+                s.motion(x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps)?;
+            }
+            s.release_last()
+        }
+        Action::Scroll(x, y, steps) => {
+            if *steps == 0 || steps.abs() > MAX_SCROLL * 10 {
+                return Err(format!("invalid scroll step count {steps}"));
+            }
+            let s = Injector::begin(authorized, ACTION_BUDGET)?;
+            s.motion(*x, *y)?;
+            for _ in 0..steps.unsigned_abs() {
+                s.scroll(steps.signum())?;
+            }
+            Ok(())
+        }
+        Action::Text(text) => {
+            if text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
+            {
+                return Err(String::from("text contains control characters"));
+            }
+            let mut s = Injector::begin(authorized, TEXT_BUDGET)?;
+            for c in text.chars().filter(|&c| c != '\r') {
+                s.press(Event::Key(x11::char_keysym(c), true))?;
+                s.release_last()?;
+            }
+            Ok(())
+        }
+        Action::Key(spec) => {
+            let chord = parse_key(spec)?;
+            let mut s = Injector::begin(authorized, ACTION_BUDGET)?;
+            for &m in &chord.modifiers {
+                s.press(Event::Key(m, true))?;
+            }
+            s.press(Event::Key(chord.key, true))?;
+            s.release_all()
         }
     }
 }
