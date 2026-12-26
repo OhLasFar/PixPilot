@@ -111,7 +111,7 @@ pub fn check_window(hwnd: HWND) -> Result<(), String> {
     match window_integrity(hwnd) {
         Probe::Elevated(name) => Err(format!(
             "{ELEVATED_PREFIX} \"{name}\" runs elevated (administrator); Windows UIPI \
-silently drops injected input to it - approve it by hand or relaunch PixPilot as administrator"
+silently drops injected input to it - approve it by hand, or run `PixPilot.exe setup-elevated` once so PixPilot runs elevated at every logon"
         )),
         Probe::Normal => Ok(()),
         Probe::Inaccessible => Err(describe_inaccessible(hwnd)),
@@ -157,7 +157,7 @@ pub fn describe_inaccessible(hwnd: HWND) -> String {
     match window_integrity(hwnd) {
         Probe::Elevated(name) => format!(
             "{ELEVATED_PREFIX} \"{name}\" runs elevated (administrator); Windows UIPI \
-silently drops injected input to it - approve it by hand or relaunch PixPilot as administrator"
+silently drops injected input to it - approve it by hand, or run `PixPilot.exe setup-elevated` once so PixPilot runs elevated at every logon"
         ),
         Probe::Normal | Probe::Inaccessible => {
             String::from("target process is not accessible (elevated or protected)")
@@ -260,6 +260,47 @@ fn integrity_level(pid: u32) -> Option<u32> {
         }
         Some(*sub)
     }
+}
+
+/// `true` while this process runs at High integrity or above (an
+/// elevated `PixPilot` can inject input into other elevated windows).
+#[cfg(target_os = "windows")]
+#[must_use]
+pub fn self_elevated() -> bool {
+    const HIGH_RID: u32 = 0x3000;
+    integrity_level(current_pid()).is_some_and(|rid| rid >= HIGH_RID)
+}
+
+/// `true` while `pid` is an alive process, queried with the least
+/// privileges needed - used to validate a stale `elevated` marker file.
+#[cfg(target_os = "windows")]
+#[must_use]
+#[allow(unsafe_code)]
+pub fn pid_alive(pid: u32) -> bool {
+    // SAFETY: read-only open; the handle is closed before returning.
+    unsafe {
+        let process: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        CloseHandle(process);
+        true
+    }
+}
+
+/// Non-Windows platforms have no elevation split.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub const fn self_elevated() -> bool {
+    false
+}
+
+/// Non-Windows stub: always reports dead so the marker path stays
+/// inert.
+#[cfg(not(target_os = "windows"))]
+#[must_use]
+pub const fn pid_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Executable file name for `pid`, or `"<pid N>"` when the image path

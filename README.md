@@ -244,6 +244,28 @@ posted messages (Chromium-family windows and games often ignore them),
 UIPI still filters messages into elevated apps, and success means
 "posted", not "the app reacted" - verify with a screenshot.
 
+## Elevated apps (Windows)
+
+Tools refuse input to elevated (administrator) windows with
+`ELEVATED_TARGET`: Windows UIPI drops it silently, so PixPilot reports
+the wall instead of pretending. To drive those apps the same way
+FanControl does, opt in once:
+
+```text
+PixPilot.exe setup-elevated          # registers a logon task (one UAC prompt, once)
+PixPilot.exe setup-elevated --remove # drops it again
+```
+
+The `PixPilot Elevated` scheduled task starts the resident elevated at
+every logon with no further prompts. While it runs, a medium-integrity
+`PixPilot.exe mcp` relays its whole stdio session through a named pipe
+to an elevated sibling the resident spawns (the client must be the very
+same `PixPilot.exe`), so every tool - input included - runs at High
+integrity and elevated targets become reachable. Without the task or
+when the resident is not elevated the `mcp` runs normally on its own
+integrity. The UAC secure desktop itself stays unreachable regardless:
+no user-mode process can see or click it.
+
 ## Linux (X11 and Wayland)
 
 The Linux build speaks X11 directly (no libX11 needed): XTest for input,
@@ -344,11 +366,11 @@ back when `preserve_pointer` is on; `elements`, the agent desktop and
 
 - One consent shape only: the whole desktop, until stopped. No timer, no
   per-window scope.
-- No OS elevation and no UAC bypass: elevated applications stay out of
-  reach (the tools answer `ELEVATED_TARGET` instead of dropping input
-  silently), the UAC secure desktop is likewise unreachable
+- No UAC bypass: elevated applications answer `ELEVATED_TARGET` unless
+  you opt into `setup-elevated` (a standard logon task, see "Elevated
+  apps"), and the UAC secure desktop is unreachable regardless
   (`SECURE_DESKTOP` on every read and action, `secure_desktop` in
-  `status`), and `ctrl+alt+f10` is refused as a key chord so the
+  `status`). `ctrl+alt+f10` is refused as a key chord so the
   emergency stop stays yours.
 - MCP uses local stdio only.
 - WebView2 uses a local profile for the interface.

@@ -46,6 +46,12 @@ fn run() -> i32 {
             pixpilot::control::Mode::Resident,
         ),
         ["mcp"] => {
+            // An elevated resident (issue #35) serves an elevated `mcp`
+            // over a named pipe: this medium process then only pumps
+            // bytes and every action is injected at High integrity.
+            if pixpilot::elevated::relay() {
+                return 0;
+            }
             let shared = Shared::new(true, false);
             // `connected` stays false until the rmcp handshake completes
             // inside `PilotServer::run`.
@@ -59,15 +65,32 @@ fn run() -> i32 {
             });
             pixpilot::control::run(&shared, pixpilot::control::Mode::Agent)
         }
-        ["mcp", "--headless"] => pixpilot::mcp::PilotServer::run(Shared::new(true, true)),
+        ["mcp", "--headless"] => {
+            if pixpilot::elevated::relay() {
+                return 0;
+            }
+            pixpilot::mcp::PilotServer::run(Shared::new(true, true))
+        }
         // Control contract for PixTray and any local UI: no window
         // handles needed, just the session file and named mutexes.
         ["arm"] => pixpilot::control::arm_cli(),
         ["stop"] => pixpilot::control::stop_cli(),
         ["state"] => pixpilot::control::state_cli(),
         ["quit"] => pixpilot::control::quit_cli(),
+        // One-time setup (issue #35): a logon task that starts the
+        // resident elevated, then every `mcp` relays its actions to an
+        // elevated sibling so elevated targets are reachable too.
+        ["setup-elevated"] => pixpilot::elevated::setup_cli(false, false),
+        ["setup-elevated", "--remove"] => pixpilot::elevated::setup_cli(true, false),
+        ["setup-elevated", "--elevated-child"] => pixpilot::elevated::setup_cli(false, true),
+        ["setup-elevated", "--remove", "--elevated-child"]
+        | ["setup-elevated", "--elevated-child", "--remove"] => {
+            pixpilot::elevated::setup_cli(true, true)
+        }
         _ => {
-            eprintln!("usage: PixPilot.exe [mcp [--headless] | arm | stop | state | quit]");
+            eprintln!(
+                "usage: PixPilot.exe [mcp [--headless] | arm | stop | state | quit | setup-elevated [--remove]]"
+            );
             2
         }
     }

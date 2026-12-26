@@ -231,6 +231,13 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
     crate::state::auto_arm(shared, hotkey_available());
 
     if mode == Mode::Resident {
+        // Elevated resident (issue #35): declare the marker `mcp`
+        // children check and serve the pipe that spawns elevated `mcp`
+        // siblings for them.
+        crate::elevated::mark_resident(true);
+        if crate::integrity::self_elevated() {
+            std::thread::spawn(crate::elevated::serve);
+        }
         tray_build();
     }
     start_timers(msg);
@@ -320,6 +327,7 @@ fn teardown(shared: &Shared, mode: Mode) {
     // NOT revoke on exit (arming is the user's intent, not the client's).
     if mode == Mode::Resident {
         revoke(shared);
+        crate::elevated::mark_resident(false);
     }
     indicator_destroy();
     crate::cursor::shutdown();

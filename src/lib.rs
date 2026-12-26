@@ -39,6 +39,7 @@ pub mod agentdesk;
 pub mod control;
 #[cfg(target_os = "windows")]
 pub mod desktop_data;
+pub mod elevated;
 pub mod fx;
 #[cfg(target_os = "windows")]
 pub mod input;
