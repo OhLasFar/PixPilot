@@ -30,7 +30,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon, the control window or `bypass_all` in config.json, which arms it automatically; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer (launch apps there with launch_app). Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it, or auto-arm it with `bypass_all` in config.json. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon, the control window or `bypass_all` in config.json, which arms it automatically; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer. launch_app starts apps on the active desktop and, by default, focuses the window the app already has there instead of opening a new one. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it, or auto-arm it with `bypass_all` in config.json. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -189,51 +189,25 @@ impl PilotServer {
         json_result(&desktop_state())
     }
 
-    /// `launch_app`: start an app on the agent desktop and report the
-    /// windows it opened there.
+    /// `launch_app`: start an app on the active desktop - the user's
+    /// own desktop by default, the agent desktop while `use_desktop
+    /// agent` is set - or focus the window it already has there
+    /// (`reuse`, on by default), and report the desktop's windows.
     async fn launch_app(&self, args: &Value) -> CallToolResult {
         if let Err((code, msg)) = self.desktop_grant() {
             return error_result(&code, &msg);
         }
-        if !crate::agentdesk::active() {
-            return error_result(
-                "INVALID_ARGUMENT",
-                "launch_app only works on the agent desktop: call use_desktop with desktop \"agent\" first",
-            );
-        }
-        let (app, app_args) = match parse_launch(args) {
+        let (app, app_args, reuse) = match parse_launch(args) {
             Ok(v) => v,
             Err(e) => return error_result("INVALID_ARGUMENT", &e),
         };
         let launched = tokio::task::spawn_blocking(move || {
-            let before = crate::agentdesk::window_pids();
-            let (pid, exe) = crate::agentdesk::launch(&app, &app_args)?;
-            // Wait (bounded) for the app's first window on the agent desktop.
-            let deadline = Instant::now() + std::time::Duration::from_secs(8);
-            let mut appeared = false;
-            while Instant::now() < deadline {
-                let now = crate::agentdesk::window_pids();
-                if now.contains(&pid) || now.iter().any(|p| !before.contains(p)) {
-                    appeared = true;
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
-            let windows = crate::agentdesk::run(input::windows)?;
-            Ok::<_, String>((pid, exe, appeared, windows))
+            let agent = crate::agentdesk::active();
+            crate::agentdesk::launch_or_focus(&app, &app_args, reuse).map(|o| (agent, o))
         })
         .await;
         match launched {
-            Ok(Ok((pid, exe, appeared, windows))) => {
-                let mut out = json!({"pid": pid, "exe": exe, "windows": windows});
-                if !appeared {
-                    out["note"] = json!(
-                        "no new window appeared on the agent desktop: a single-instance app (a browser that is already running, Office, Explorer) may have opened it on the user's desktop instead; start it with its own profile, e.g. a browser with --user-data-dir"
-                    );
-                }
-                json_result(&out)
-            }
+            Ok(Ok((agent, outcome))) => json_result(&launch_json(outcome, agent)),
             Ok(Err(e)) => error_result("LAUNCH_FAILED", &e),
             Err(e) => error_result("INTERNAL", &e.to_string()),
         }
@@ -553,8 +527,9 @@ fn desktop_state() -> Value {
     })
 }
 
-/// `launch_app` arguments: `app` plus optional string `args`.
-fn parse_launch(args: &Value) -> Result<(String, Vec<String>), String> {
+/// `launch_app` arguments: `app`, optional string `args` and `reuse`
+/// (default true).
+fn parse_launch(args: &Value) -> Result<(String, Vec<String>, bool), String> {
     let app = str_arg(args, "app")?.trim().to_string();
     if app.is_empty() {
         return Err(String::from("empty `app`"));
@@ -571,7 +546,59 @@ fn parse_launch(args: &Value) -> Result<(String, Vec<String>), String> {
             .collect::<Result<_, _>>()?,
         Some(_) => return Err(String::from("`args` must be an array of strings")),
     };
-    Ok((app, list))
+    let reuse = match args.get("reuse") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(String::from("`reuse` must be a boolean")),
+    };
+    Ok((app, list, reuse))
+}
+
+/// The `launch_app` reply: one shape for a fresh spawn and for a
+/// focused existing window; `reused` tells them apart.
+fn launch_json(outcome: crate::agentdesk::LaunchOutcome, agent: bool) -> Value {
+    match outcome {
+        crate::agentdesk::LaunchOutcome::Reused {
+            exe,
+            window,
+            windows,
+            note,
+        } => {
+            let mut out = json!({
+                "reused": true,
+                "exe": exe,
+                "window": window,
+                "windows": windows,
+            });
+            if let Some(n) = note {
+                out["note"] = json!(format!(
+                    "the existing window could not take the foreground: {n}"
+                ));
+            }
+            out
+        }
+        crate::agentdesk::LaunchOutcome::Started {
+            pid,
+            exe,
+            appeared,
+            windows,
+        } => {
+            let mut out = json!({
+                "reused": false,
+                "pid": pid,
+                "exe": exe,
+                "windows": windows,
+            });
+            if !appeared {
+                out["note"] = json!(if agent {
+                    "no new window appeared on the agent desktop: a single-instance app (a browser that is already running, Office, Explorer) may have opened it on the user's desktop instead; start it with its own profile, e.g. a browser with --user-data-dir"
+                } else {
+                    "no new window appeared: the app may still be starting, or a single-instance app reused an existing window (check `windows`)"
+                });
+            }
+            out
+        }
+    }
 }
 
 /// Screen point the agent cursor glides to before `action`, if any.
@@ -1059,7 +1086,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "use_desktop",
             title: "Choose the desktop",
-            desc: "Pick where you work. \"user\" (default) is the user's own desktop. \"agent\" is a hidden desktop in the same session where you work out of the user's way: the user watches it in a live viewer window and their pointer, keyboard and apps stay theirs. On the agent desktop start apps with launch_app; every action is delivered in the background (UIA, posted messages), screenshot captures the agent desktop, and apps that need real mouse or keyboard input (games) do not work there. Stay on the user's desktop unless the user asked for the agent desktop or the task benefits from it. Requires active consent.",
+            desc: "Pick where you work. \"user\" (default) is the user's own desktop. \"agent\" is a hidden desktop in the same session where you work out of the user's way: the user watches it in a live viewer window and their pointer, keyboard and apps stay theirs. launch_app starts apps on whichever desktop is active; on the agent desktop every action is delivered in the background (UIA, posted messages), screenshot captures the agent desktop, and apps that need real mouse or keyboard input (games) do not work there. Stay on the user's desktop unless the user asked for the agent desktop or the task benefits from it. Requires active consent.",
             input: obj(
                 json!({"desktop": {"type": "string", "enum": ["user", "agent"]}}),
                 &["desktop"],
@@ -1071,12 +1098,13 @@ fn catalogue() -> Vec<Def> {
         },
         Def {
             name: "launch_app",
-            title: "Launch an app on the agent desktop",
-            desc: "Start an app on the agent desktop (use_desktop agent first) and return its windows. `app` is a full path or a name like notepad, msedge or code; `args` are passed as separate arguments. Single-instance apps already open on the user's desktop (a running browser, Office, Explorer) may open there instead: give browsers their own profile, e.g. args [\"--user-data-dir=C:\\\\Temp\\\\agent-profile\"]. Requires active consent.",
+            title: "Launch or focus an app",
+            desc: "Start an app on the active desktop - the user's own desktop by default, the agent desktop after use_desktop agent - and return its windows. `app` is a full path or a name like notepad, msedge or code; `args` are passed as separate arguments. `reuse` defaults to true: when the resolved app already has a window on that desktop it is focused and returned instead of a new process being spawned; pass reuse:false to force a fresh process. When the user refers to an app or screen they already have open, prefer listing it with `windows` and letting this reuse focus it over starting a second instance. On the agent desktop a single-instance app already open on the user's desktop (a running browser, Office, Explorer) may still open there: give browsers their own profile, e.g. args [\"--user-data-dir=C:\\\\Temp\\\\agent-profile\"]. Requires active consent.",
             input: obj(
                 json!({
                     "app": {"type": "string"},
                     "args": {"type": "array", "items": {"type": "string"}},
+                    "reuse": {"type": "boolean", "default": true, "description": "Reuse an already-open window of the same executable on the active desktop (focus it, no new process). Set false to force a fresh process."},
                 }),
                 &["app"],
             ),
@@ -1098,7 +1126,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "windows",
             title: "List windows",
-            desc: "List eligible top-level windows for background targeting: `id` (pass it as `window` on the action tools; a raw window handle in hex like 0xF01E4 - e.g. a PixTray list_windows id - is also accepted), title, owning app, client-area origin (x,y) and size in virtual-screen pixels, and whether the window is foreground. Requires active consent.",
+            desc: "List eligible top-level windows for background targeting: `id` (pass it as `window` on the action tools; a raw window handle in hex like 0xF01E4 - e.g. a PixTray list_windows id - is also accepted), title, owning app, client-area origin (x,y) and size in virtual-screen pixels, and whether the window is foreground. When the user refers to an app or screen they already have open, find its window here and act on it instead of launching a new copy (launch_app's reuse focuses it). Requires active consent.",
             input: obj(json!({}), &[]),
             output: Some(json!({
                 "type": "object",
@@ -1458,13 +1486,19 @@ mod tests {
 
     #[test]
     fn launch_arguments_are_validated() {
-        let (app, args) =
+        let (app, args, reuse) =
             parse_launch(&json!({"app": " notepad ", "args": ["a b", "c"]})).expect("valid");
         assert_eq!(app, "notepad");
         assert_eq!(args, vec!["a b".to_string(), "c".to_string()]);
+        assert!(reuse);
+        let (_, _, reuse) = parse_launch(&json!({"app": "x", "reuse": false})).expect("valid");
+        assert!(!reuse);
+        let (_, _, reuse) = parse_launch(&json!({"app": "x", "reuse": true})).expect("valid");
+        assert!(reuse);
         assert!(parse_launch(&json!({"app": ""})).is_err());
         assert!(parse_launch(&json!({"app": "x", "args": "nope"})).is_err());
         assert!(parse_launch(&json!({"app": "x", "args": [1]})).is_err());
+        assert!(parse_launch(&json!({"app": "x", "reuse": "yes"})).is_err());
         assert!(parse_launch(&json!({})).is_err());
     }
 
