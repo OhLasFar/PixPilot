@@ -250,6 +250,7 @@ fn resolve_target(target: &Target, action: &Action) -> Result<Resolved, String> 
             let hit = hit_window(*x, *y)?;
             let root = root_window(hit);
             eligibility(root).map_err(|e| format!("target window: {e}"))?;
+            crate::integrity::check_window(root)?;
             let client = super::client_size(root);
             ensure_consent_free(root, hit)?;
             Ok(Resolved {
@@ -277,6 +278,7 @@ fn resolve_target(target: &Target, action: &Action) -> Result<Resolved, String> 
                     .ok_or_else(|| String::from("element has no top-level window"))?,
             };
             eligibility(root).map_err(|e| format!("target window: {e}"))?;
+            crate::integrity::check_window(root)?;
             let client = super::client_size(root);
             // The element's live centre drives the message fallback.
             let pt = match action {

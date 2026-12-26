@@ -388,6 +388,12 @@ impl<'a> DesktopGuard<'a> {
         if pointer && buttons_held() {
             return Err(String::from("a mouse button is currently held"));
         }
+        if keyboard {
+            // Text and chords go to the foreground window; naming an
+            // elevated one here beats SendInput being silently dropped
+            // by UIPI (issue #33).
+            crate::integrity::check_foreground()?;
+        }
         Ok(guard)
     }
 
@@ -486,6 +492,7 @@ fn consent_free_point(x: i32, y: i32) -> Result<POINT, String> {
     if hit_is_protected(pt) {
         return Err(String::from("the point targets a PixPilot consent surface"));
     }
+    crate::integrity::check_point(x, y)?;
     Ok(pt)
 }
 

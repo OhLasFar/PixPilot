@@ -345,8 +345,11 @@ back when `preserve_pointer` is on; `elements`, the agent desktop and
 - One consent shape only: the whole desktop, until stopped. No timer, no
   per-window scope.
 - No OS elevation and no UAC bypass: elevated applications stay out of
-  reach, and `ctrl+alt+f10` is refused as a key chord so the emergency
-  stop stays yours.
+  reach (the tools answer `ELEVATED_TARGET` instead of dropping input
+  silently), the UAC secure desktop is likewise unreachable
+  (`SECURE_DESKTOP` on every read and action, `secure_desktop` in
+  `status`), and `ctrl+alt+f10` is refused as a key chord so the
+  emergency stop stays yours.
 - MCP uses local stdio only.
 - WebView2 uses a local profile for the interface.
 - Builds are not code-signed yet; compare downloads with

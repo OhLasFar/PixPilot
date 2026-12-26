@@ -20,6 +20,9 @@
 //!   `webhost.rs` (GPL-3.0-or-later).
 //! - [`mcp`]: the rmcp stdio server exposing the input tools.
 //! - [`input`]: window enumeration, focus and input injection.
+//! - [`integrity`]: the two Windows walls input cannot cross - the
+//!   secure desktop (UAC, lock screen) and elevated processes - reported
+//!   as explicit tool errors instead of silent drops.
 //! - [`desktop_data`]: clipboard and screenshot access guarded by a
 //!   whole-desktop grant.
 
@@ -39,6 +42,7 @@ pub mod desktop_data;
 pub mod fx;
 #[cfg(target_os = "windows")]
 pub mod input;
+pub mod integrity;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod mcp;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

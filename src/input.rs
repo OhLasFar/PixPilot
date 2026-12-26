@@ -420,7 +420,9 @@ fn identity_for(id: &str) -> Result<Identity, String> {
     }
     eligibility(hwnd)?;
     let pid = window_pid(hwnd).ok_or_else(|| err.clone())?;
-    let created = query_process(pid).ok_or_else(|| err.clone())?.created;
+    let created = query_process(pid)
+        .ok_or_else(|| crate::integrity::describe_inaccessible(hwnd))?
+        .created;
     let tag = class_tag(&class_name(hwnd));
     Ok(Identity {
         hwnd,
@@ -439,7 +441,7 @@ fn revalidate(ident: &Identity) -> Result<Window, String> {
         return Err(String::from("window identity mismatch (recycled handle)"));
     }
     let proc =
-        query_process(pid).ok_or_else(|| String::from("target process is not accessible"))?;
+        query_process(pid).ok_or_else(|| crate::integrity::describe_inaccessible(ident.hwnd))?;
     if proc.created != ident.created {
         return Err(String::from("window identity mismatch (process restarted)"));
     }

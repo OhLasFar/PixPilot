@@ -30,7 +30,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon, the control window or `bypass_all` in config.json, which arms it automatically; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer. launch_app starts apps on the active desktop and, by default, focuses the window the app already has there instead of opening a new one. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it, or auto-arm it with `bypass_all` in config.json. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon, the control window or `bypass_all` in config.json, which arms it automatically; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer. launch_app starts apps on the active desktop and, by default, focuses the window the app already has there instead of opening a new one. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it, or auto-arm it with `bypass_all` in config.json. The grant survives client disconnects. Two Windows walls are reported, not bypassed: an elevated (admin) target answers ELEVATED_TARGET - approve it by hand or relaunch PixPilot as administrator; while a UAC consent or the lock screen owns the secure desktop every read and action answers SECURE_DESKTOP and status reports secure_desktop:true. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -158,6 +158,7 @@ impl PilotServer {
             "remaining_seconds": remaining,
             "cursor": crate::cursor::identity().to_json(),
             "workspace": desktop_state(),
+            "secure_desktop": crate::integrity::secure_desktop_active(),
         }))
     }
 
@@ -442,6 +443,7 @@ fn run_action(
     if !grant_is_live(shared, generation) {
         return Err(stale_grant());
     }
+    secure_desktop_gate()?;
     // The callback lets perform abort mid-drag / mid-text the instant the
     // exact captured grant is revoked, replaced or expires.
     let authorized = || grant_is_live(shared, generation);
@@ -488,11 +490,39 @@ fn run_action(
         }
         (GrantScope::Desktop, None) => input::perform_desktop(action, &authorized),
     }
-    .map_err(|e| ("INPUT_FAILED".to_string(), e));
+    .map_err(|e| (tool_error_code(&e, "INPUT_FAILED"), e));
     if result.is_ok() {
         pulse();
     }
     result
+}
+
+/// `SECURE_DESKTOP` while the Windows secure desktop (UAC consent, lock
+/// screen) owns input: no user-mode tool can see or click it, and every
+/// desktop read would return a stale frame (issue #32). The agent
+/// desktop is exempt: its posted-message backend still works there.
+fn secure_desktop_gate() -> Result<(), (String, String)> {
+    if !crate::agentdesk::active() && crate::integrity::secure_desktop_active() {
+        return Err((
+            String::from("SECURE_DESKTOP"),
+            String::from(
+                "the Windows secure desktop (UAC consent or lock screen) is active: \
+it cannot be captured or clicked by any user-mode tool - approve it by hand",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Tool error code for an action failure; messages starting with
+/// [`integrity::ELEVATED_PREFIX`] map to `ELEVATED_TARGET` so an agent
+/// can tell UIPI refusals apart from generic failures (issue #33).
+fn tool_error_code(message: &str, fallback: &str) -> String {
+    if message.starts_with(crate::integrity::ELEVATED_PREFIX) {
+        String::from("ELEVATED_TARGET")
+    } else {
+        String::from(fallback)
+    }
 }
 
 /// Background target for an action on the agent desktop: the window
@@ -691,8 +721,9 @@ where
     if !grant.scope.is_desktop() || !grant_is_live(shared, generation) {
         return Err(stale_grant());
     }
+    secure_desktop_gate()?;
     let authorized = || grant_is_live(shared, generation);
-    let result = f(&authorized).map_err(|e| ("DESKTOP_FAILED".to_string(), e))?;
+    let result = f(&authorized).map_err(|e| (tool_error_code(&e, "DESKTOP_FAILED"), e))?;
     if sensitive && !grant_is_live(shared, generation) {
         return Err(stale_grant());
     }
@@ -1052,6 +1083,7 @@ fn catalogue() -> Vec<Def> {
             "remaining_seconds": {"type": ["integer", "null"]},
             "cursor": cursor_schema(),
             "workspace": workspace_schema(),
+            "secure_desktop": {"type": "boolean", "description": "true while the UAC/lock secure desktop owns input: reads are stale and actions answer SECURE_DESKTOP."},
         },
         "required": ["state", "scope"],
     });
@@ -1059,7 +1091,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "status",
             title: "Consent status",
-            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until the user stops it. Only the user can grant access in PixPilot (or auto-arm it via `bypass_all` in config.json).",
+            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until the user stops it. Only the user can grant access in PixPilot (or auto-arm it via `bypass_all` in config.json). secure_desktop:true means a UAC consent or the lock screen owns input: reads are stale and every action answers SECURE_DESKTOP.",
             input: obj(json!({}), &[]),
             output: Some(status_out.clone()),
             read_only: true,
@@ -1126,7 +1158,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "windows",
             title: "List windows",
-            desc: "List eligible top-level windows for background targeting: `id` (pass it as `window` on the action tools; a raw window handle in hex like 0xF01E4 - e.g. a PixTray list_windows id - is also accepted), title, owning app, client-area origin (x,y) and size in virtual-screen pixels, and whether the window is foreground. When the user refers to an app or screen they already have open, find its window here and act on it instead of launching a new copy (launch_app's reuse focuses it). Requires active consent.",
+            desc: "List eligible top-level windows for background targeting: `id` (pass it as `window` on the action tools; a raw window handle in hex like 0xF01E4 - e.g. a PixTray list_windows id - is also accepted), title, owning app, client-area origin (x,y) and size in virtual-screen pixels, and whether the window is foreground. Elevated (admin) windows are absent: their processes cannot be opened and input to them would be dropped - clicking their coordinates answers ELEVATED_TARGET. When the user refers to an app or screen they already have open, find its window here and act on it instead of launching a new copy (launch_app's reuse focuses it). Requires active consent.",
             input: obj(json!({}), &[]),
             output: Some(json!({
                 "type": "object",
@@ -1177,7 +1209,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "click",
             title: "Click",
-            desc: "Click at absolute virtual-screen coordinates - or at `element` from a fresh `elements` snapshot: #N or a name substring like \"Send\" (pass the same `window` or `x`+`y` scope the dump used). Prefer `element`/`window` targeting for web and dynamic layouts: an absolute point lands on whatever window is topmost there and goes stale the instant the app reflows, while an element click activates that exact control even after it moved; `window`/`element`/`background` deliver in the background without moving the cursor or taking focus. `button`: left (default), right, double or middle. The result reports the title of the window that received the click.",
+            desc: "Click at absolute virtual-screen coordinates - or at `element` from a fresh `elements` snapshot: #N or a name substring like \"Send\" (pass the same `window` or `x`+`y` scope the dump used). Prefer `element`/`window` targeting for web and dynamic layouts: an absolute point lands on whatever window is topmost there and goes stale the instant the app reflows, while an element click activates that exact control even after it moved; `window`/`element`/`background` deliver in the background without moving the cursor or taking focus. `button`: left (default), right, double or middle. The result reports the title of the window that received the click. Windows walls are explicit: an elevated (admin) target answers ELEVATED_TARGET, and while a UAC prompt or lock screen holds the secure desktop the call answers SECURE_DESKTOP - neither can be reached by user-mode input.",
             input: json!({
                 "type": "object",
                 "properties": merge_props(
@@ -1241,7 +1273,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "type_text",
             title: "Type text",
-            desc: "Type Unicode text wherever the keyboard focus currently is; inserts at the caret like a keyboard and never clears existing text. Without `window` the text goes to the app holding focus - which may not be the window in your screenshot, so prefer `window` when windows overlap; with `window` the text is posted to that window's focused control in the background.",
+            desc: "Type Unicode text wherever the keyboard focus currently is; inserts at the caret like a keyboard and never clears existing text. Without `window` the text goes to the app holding focus - which may not be the window in your screenshot, so prefer `window` when windows overlap; with `window` the text is posted to that window's focused control in the background. A focus or target held by an elevated (admin) app answers ELEVATED_TARGET; a UAC prompt or lock screen answers SECURE_DESKTOP.",
             input: obj(
                 merge_props(
                     json!({"text": {"type": "string", "description": "Text to type."}}),
@@ -1257,7 +1289,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "press_key",
             title: "Press key",
-            desc: "Press a key or a modifier chord. Accepts enter, tab, escape, backspace, delete, arrows, home, end, space, letters, digits, function keys and chords like ctrl+a, ctrl+shift+s, alt+tab, win+e. With `window` the key messages are posted to that window's focused control in the background: apps that poll real key state (Chromium, Electron, games) usually ignore posted modifier chords - the result then reports modifier_delivery:\"posted\", and for a reliable chord prefer delivery without `window` while that window holds the focus.",
+            desc: "Press a key or a modifier chord. Accepts enter, tab, escape, backspace, delete, arrows, home, end, space, letters, digits, function keys and chords like ctrl+a, ctrl+shift+s, alt+tab, win+e. With `window` the key messages are posted to that window's focused control in the background: apps that poll real key state (Chromium, Electron, games) usually ignore posted modifier chords - the result then reports modifier_delivery:\"posted\", and for a reliable chord prefer delivery without `window` while that window holds the focus. A focus or target held by an elevated (admin) app answers ELEVATED_TARGET; a UAC prompt or lock screen answers SECURE_DESKTOP.",
             input: obj(
                 merge_props(
                     json!({"key": {"type": "string", "description": "Key name or chord, e.g. `f5`, `a`, `ctrl+a`, `ctrl+shift+s`."}}),
@@ -1315,7 +1347,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "screenshot",
             title: "Screenshot desktop",
-            desc: "Capture all monitors as one PNG image. Requires active consent.",
+            desc: "Capture all monitors as one PNG image. Requires active consent. While a UAC prompt or the lock screen owns the secure desktop the call answers SECURE_DESKTOP instead of returning a stale frame.",
             input: obj(json!({}), &[]),
             output: None,
             read_only: true,
