@@ -245,11 +245,7 @@ fn take_request(name: &str) -> bool {
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age <= REQUEST_TTL);
     // Remove either way: the request is consumed or stale.
-    if std::fs::remove_file(&path).is_ok() {
-        fresh
-    } else {
-        false
-    }
+    std::fs::remove_file(&path).is_ok() && fresh
 }
 
 // ---- one-shot commands (`PixPilot.exe arm|stop|state|quit`) --------------
