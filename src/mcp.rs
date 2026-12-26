@@ -2,7 +2,9 @@
 //!
 //! Disabled by consent, not by a flag: every input tool fails closed with
 //! `NOT_AUTHORIZED` until the local user grants a window or desktop session
-//! in the `PixPilot` window. The server itself runs from process start in `mcp` mode (so
+//! in the `PixPilot` window - or until `bypass_all` in `config.json` arms
+//! it automatically ([`crate::state::auto_arm`], still refused without the
+//! emergency stop). The server itself runs from process start in `mcp` mode (so
 //! `initialize`, `tools/list` and `status` always answer), including in
 //! `--headless` where granting is impossible by construction.
 //!
@@ -28,7 +30,7 @@ use crate::session::{ActiveGrant, GrantScope};
 use crate::state::{self, Shared};
 
 /// Server instructions sent at `initialize`.
-const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon or the control window; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer. launch_app starts apps on the active desktop and, by default, focuses the window the app already has there instead of opening a new one. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
+const INSTRUCTIONS: &str = "PixPilot gives you mouse and keyboard control only while the local user keeps agent control enabled (the PixPilot tray icon, the control window or `bypass_all` in config.json, which arms it automatically; Ctrl+Alt+F10, the banner or the `stop` tool ends it instantly). You have your own on-screen cursor that the user watches glide to each action (their pointer stays theirs): call set_cursor once with your name. You work on the user's desktop by default; use_desktop \"agent\" moves you to a hidden agent desktop the user watches in a viewer. launch_app starts apps on the active desktop and, by default, focuses the window the app already has there instead of opening a new one. Call status first: when `state` is \"active\" with `scope` \"desktop\", positions are absolute virtual-screen pixels across all monitors and clipboard_read, clipboard_write, clipboard_files and screenshot are unlocked. Action tools also take `window` (an id from the `windows` tool, or a raw handle in hex like 0xF01E4) or `background` to act on a window without moving the cursor or taking focus; `backend` in the result reports how the action was delivered and `window` the title of the window that received it - check it when windows overlap, since a bare x,y click lands on whatever is topmost at the point and goes stale the instant an app reflows its layout. For dynamic or web content prefer `elements` + `click` with `element` (#N or a unique name substring), which activates that exact control even after it moved. Keyboard actions go to the current focus (or the window's focused control with `window`); posted modifier chords are reported via modifier_delivery because Chromium-family apps may ignore them. If you cannot use `screenshot`, call `elements` for a numbered text tree of a window's controls and `click` its #N index. If state is \"disabled\", stop: you cannot request consent yourself; only the user can enable it, or auto-arm it with `bypass_all` in config.json. The grant survives client disconnects. If PixPilot itself misbehaves, prepare a report with report_bug and offer to file it with the user's OK. Never type or read secrets.";
 
 /// Keys accepted by `press_key`.
 const KEYS: [&str; 12] = [
@@ -69,7 +71,13 @@ impl PilotServer {
     /// dedicated thread when a UI is up (`mcp`), or on the main thread for
     /// `--headless`. Returns the process exit code.
     pub fn run(shared: Arc<Shared>) -> i32 {
-        if !shared.headless {
+        if shared.headless {
+            // `bypass_all`: a headless server has no UI thread to arm
+            // from, so it arms here. Still fails closed while no
+            // interactive PixPilot holds the emergency stop. (The
+            // `mcp` sidecar arms in `control::run` instead.)
+            crate::state::auto_arm(&shared, crate::control::emergency_stop_held());
+        } else {
             crate::cursor::enable();
         }
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -1051,7 +1059,7 @@ fn catalogue() -> Vec<Def> {
         Def {
             name: "status",
             title: "Consent status",
-            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until the user stops it. Only the user can grant access in PixPilot.",
+            desc: "Check the session, scope and geometry before acting. A null remaining_seconds means until the user stops it. Only the user can grant access in PixPilot (or auto-arm it via `bypass_all` in config.json).",
             input: obj(json!({}), &[]),
             output: Some(status_out.clone()),
             read_only: true,
@@ -1694,6 +1702,7 @@ mod tests {
         Shared::with_session(
             crate::session::SessionManager::at(dir.join("session.json")),
             true,
+            false,
             false,
         )
     }

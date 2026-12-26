@@ -4,6 +4,8 @@
 //!
 //! - [`session`]: the consent state shared through `session.json`,
 //!   disabled by default, always a whole-desktop grant until stop.
+//! - [`config`]: the persistent settings (`config.json`), including
+//!   `bypass_all` which arms consent automatically at process start.
 //! - [`state`]: state shared between the UI thread and the MCP worker.
 //! - [`control`]: the tray-resident consent shell (the only place a
 //!   session can be armed), the on-demand `WebView2` control window, the
@@ -21,6 +23,7 @@
 //! - [`desktop_data`]: clipboard and screenshot access guarded by a
 //!   whole-desktop grant.
 
+pub mod config;
 pub mod cursor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod raster;

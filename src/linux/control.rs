@@ -12,7 +12,9 @@
 //! A lock dies with its process, so a crash never leaves a stale role.
 //!
 //! There is no tray icon or control window on Linux yet: arming goes
-//! through `PixPilot arm` (or `PixTray`'s Extensions page).
+//! through `PixPilot arm` (or `PixTray`'s Extensions page), or happens
+//! automatically at start when `config.json` sets `bypass_all`
+//! ([`crate::state::auto_arm`]; the hotkey check still applies).
 
 #![allow(clippy::doc_markdown)]
 
@@ -131,13 +133,21 @@ pub fn stop_cli() -> i32 {
 pub fn state_cli() -> i32 {
     let session = SessionManager::new();
     println!(
-        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"version\":\"{}\"}}",
+        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"bypass_all\":{},\"version\":\"{}\"}}",
         lock_held(RESIDENT_LOCK),
         session.authorized(Instant::now()).is_some(),
         lock_held(HOTKEY_LOCK),
+        crate::config::Config::load().bypass_all,
         env!("CARGO_PKG_VERSION"),
     );
     0
+}
+
+/// `true` while some PixPilot process holds the emergency stop; the
+/// headless `mcp` worker checks it for `bypass_all`.
+#[must_use]
+pub fn emergency_stop_held() -> bool {
+    lock_held(HOTKEY_LOCK)
 }
 
 /// `PixPilot quit`: revoke and ask the resident to exit.
@@ -178,8 +188,13 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
         }
         Err(e) => {
             eprintln!("PixPilot: {e}");
-            // Without a display there is no emergency stop: stay up for
-            // the MCP worker (every grant is refused) until it quits.
+            // Without a display there is no emergency stop here: stay up
+            // for the MCP worker (every grant is refused) until it quits.
+            // A sibling PixPilot may still hold the stop for `bypass_all`.
+            shared
+                .hotkey_ok
+                .store(lock_held(HOTKEY_LOCK), Ordering::SeqCst);
+            crate::state::auto_arm(shared, lock_held(HOTKEY_LOCK));
             while !shared.quit.load(Ordering::SeqCst) {
                 std::thread::sleep(POLL);
             }
@@ -245,6 +260,8 @@ impl Ui {
                 "PixPilot: cannot register emergency stop Ctrl+Alt+F10; consent will be refused"
             );
         }
+        // `bypass_all` (config.json): arm once at start, no manual step.
+        crate::state::auto_arm(shared, ok);
         Ok(ui)
     }
 
@@ -533,6 +550,8 @@ fn run_without_x(shared: &Arc<Shared>, mode: Mode) -> i32 {
     if stop.is_some() {
         crate::linux::portal::bind_emergency_stop();
     }
+    // `bypass_all` (config.json): arm once at start, no manual step.
+    crate::state::auto_arm(shared, stop.is_some() || lock_held(HOTKEY_LOCK));
     let armed = || {
         shared
             .session

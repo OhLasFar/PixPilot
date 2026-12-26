@@ -9,10 +9,13 @@
 //! - `PixPilot.exe mcp`: launched by an MCP client. Serves the real MCP
 //!   on stdio plus the banner / cursor-ring / Ctrl+Alt+F10 sidecar in the
 //!   same process. It never opens the control window (issue #1): consent
-//!   is armed through the resident instance or the tray icon. The client
+//!   is armed through the resident instance or the tray icon - or by the
+//!   process itself at start when `bypass_all` is set. The client
 //!   disconnect exits this process but never revokes the user's grant.
 //! - `PixPilot.exe mcp --headless`: real MCP on stdio for CI, with no UI
-//!   and therefore no way to ever grant input.
+//!   and therefore no way to ever grant input - unless `bypass_all` is
+//!   set in `config.json`, which still requires a sibling `PixPilot`
+//!   holding the emergency stop.
 //! - `PixPilot.exe arm | stop | state | quit`: the one-shot control
 //!   contract for a local UI (`PixTray`'s Extensions page). `arm` grants
 //!   consent only while an interactive `PixPilot` holds the emergency
