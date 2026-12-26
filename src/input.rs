@@ -55,7 +55,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION,
-    QueryFullProcessImageNameW, Sleep,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, Sleep,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -71,10 +71,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
     GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_RESTORE, SetForegroundWindow, SetProcessDPIAware, ShowWindow, WHEEL_DELTA, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW, WindowFromPoint,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, SetProcessDPIAware, ShowWindow,
+    WHEEL_DELTA, WM_GETTEXT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 
 mod desktop;
@@ -237,6 +237,64 @@ pub fn lookup(id: &str) -> Result<Window, String> {
 pub fn focus(id: &str) -> Result<(), String> {
     let (hwnd, _) = resolve(id)?;
     activate(hwnd)
+}
+
+/// Foreground-activate a raw `HWND`, bypassing the eligibility rules:
+/// `launch_app` reuse wants to raise windows that are hidden, minimized
+/// to tray or elevated (issue #34). `ShowWindow`/`SetForegroundWindow`
+/// are not input injection, so an elevated window can still be brought
+/// up even though input to it will answer `ELEVATED_TARGET`.
+///
+/// The handle is passed as `usize`: the callers carry it across the
+/// agent-desktop executor, whose jobs must be `Send`.
+///
+/// # Errors
+/// `window no longer exists` for a stale handle; the OS foreground
+/// denial otherwise.
+#[allow(unsafe_code)]
+pub fn focus_hwnd(hwnd: usize) -> Result<(), String> {
+    let hwnd = hwnd as HWND;
+    if !is_window(hwnd) {
+        return Err(String::from("window no longer exists"));
+    }
+    // SAFETY: SW_SHOW only un-hides the window; the OS foreground policy
+    // still decides whether the request is granted.
+    unsafe {
+        if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+    activate(hwnd)
+}
+
+/// A [`Window`] snapshot without the eligibility rules - the title,
+/// bounds and identity of `hwnd` as it stands. `launch_app` uses it to
+/// report the window it focused for `reuse` even when `windows` would
+/// not list it (hidden, minimized to tray or elevated; issue #34). The
+/// reported id is descriptive only: an elevated process reads `created`
+/// as 0, and the id still cannot drive `focus`/`perform` past the
+/// eligibility rules. The handle is passed as `usize` so the call can
+/// cross the agent-desktop executor.
+pub fn describe_any(hwnd: usize) -> Option<Window> {
+    let hwnd = hwnd as HWND;
+    if !is_window(hwnd) {
+        return None;
+    }
+    let pid = window_pid(hwnd)?;
+    let proc = query_process(pid).or_else(|| query_process_limited(pid))?;
+    let class = class_name(hwnd);
+    let (width, height) = client_size(hwnd);
+    let (x, y) = client_origin(hwnd);
+    Some(Window {
+        id: encode_id(hwnd, pid, proc.created, &class),
+        title: window_text(hwnd),
+        app: proc.image,
+        x,
+        y,
+        width,
+        height,
+        focused: foreground_is(hwnd),
+    })
 }
 
 /// Perform one guarded input action against an authorized window.
@@ -599,6 +657,34 @@ fn query_process(pid: u32) -> Option<ProcessInfo> {
     }
 }
 
+/// Like [`query_process`] but with `PROCESS_QUERY_LIMITED_INFORMATION`:
+/// enough to read the image path of an elevated process, whose creation
+/// time stays unreadable (reported as 0). Used only to describe a window
+/// `launch_app` focused for `reuse` (issue #34); never for eligibility.
+#[allow(unsafe_code)]
+fn query_process_limited(pid: u32) -> Option<ProcessInfo> {
+    // SAFETY: `handle` is closed on every path; `buf`/`len` are a valid
+    // writable buffer owned by this call.
+    unsafe {
+        let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let name_ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len);
+        CloseHandle(handle);
+        if name_ok == 0 || len == 0 {
+            return None;
+        }
+        let n = (len as usize).min(buf.len());
+        Some(ProcessInfo {
+            created: 0,
+            image: String::from_utf16_lossy(&buf[..n]),
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Action guard: grant + foreground + input-state checks, release on drop
 // ---------------------------------------------------------------------------
@@ -923,18 +1009,36 @@ fn window_flags(hwnd: HWND) -> (u32, bool) {
     }
 }
 
+/// Milliseconds a cross-process window-text read may block before it
+/// gives up. `GetWindowTextW` is a synchronous `SendMessage` and waits
+/// forever on a window that stopped pumping - that hung `launch_app`
+/// for good on an elevated app minimized to tray (issue #34).
+const TEXT_QUERY_MS: u32 = 200;
+/// UTF-16 units a title read returns at most.
+const TITLE_CAP: usize = 512;
+
 #[allow(unsafe_code)]
 pub(super) fn window_text(hwnd: HWND) -> String {
-    // SAFETY: the buffer is sized from GetWindowTextLengthW plus a
-    // terminator; GetWindowTextW writes at most that many UTF-16 units.
+    // SAFETY: `buf` is a writable TITLE_CAP UTF-16 buffer; `result`
+    // receives the number of units WM_GETTEXT copied. The timeout keeps
+    // an unresponsive window from blocking the caller.
     unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
+        let mut buf = [0u16; TITLE_CAP];
+        let mut result: usize = 0;
+        let sent = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            TITLE_CAP,
+            buf.as_mut_ptr() as LPARAM,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            TEXT_QUERY_MS,
+            &raw mut result,
+        );
+        if sent == 0 || result == 0 {
             return String::new();
         }
-        let mut buf = vec![0u16; len as usize + 1];
-        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
-        String::from_utf16_lossy(&buf[..n.min(buf.len())])
+        let n = result.min(TITLE_CAP - 1);
+        String::from_utf16_lossy(&buf[..n])
     }
 }
 

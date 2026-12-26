@@ -36,7 +36,9 @@ use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ELEVATION_REQUIRED, HANDLE, HWND, LPARAM, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, RGBQUAD, SelectObject,
@@ -45,9 +47,12 @@ use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CreateDesktopW, EnumDesktopWindows, HDESK, OpenDesktopW, SetThreadDesktop, SwitchDesktop,
 };
-use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, OpenProcess, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, STARTUPINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_TRANSPARENT,
 };
@@ -347,6 +352,38 @@ pub fn launch_or_focus(app: &str, args: &[String], reuse: bool) -> Result<Launch
         // The matched window vanished between match and focus: fall
         // through to a real launch.
     }
+    // Second-chance reuse: the eligible list skips windows that are
+    // hidden, minimized to tray or elevated (issue #34), yet focusing
+    // them is all "reuse" needs - so scan every top-level window of the
+    // target desktop for a running copy of the resolved executable.
+    if reuse {
+        let hit = exe_name(&exe).and_then(|name| {
+            pick_reuse(&running_windows(agent), &name, exe_stem(&exe).as_deref()).map(|w| w.hwnd)
+        });
+        if let Some(hwnd) = hit {
+            let mut note = focus_hwnd_on(agent, hwnd).err();
+            if crate::integrity::check_window(hwnd as HWND).is_err() {
+                const ELEVATED: &str = "the app is elevated: input to it answers ELEVATED_TARGET";
+                note = Some(match note {
+                    Some(n) => format!("{n}; {ELEVATED}"),
+                    None => String::from(ELEVATED),
+                });
+            }
+            let window = if agent {
+                run(move || input::describe_any(hwnd)).unwrap_or_default()
+            } else {
+                input::describe_any(hwnd)
+            };
+            if let Some(window) = window {
+                return Ok(LaunchOutcome::Reused {
+                    exe,
+                    window,
+                    windows: desk_windows(agent),
+                    note,
+                });
+            }
+        }
+    }
     spawn_and_wait(agent, &exe, args)
 }
 
@@ -381,6 +418,133 @@ fn exe_name(path: &str) -> Option<String> {
     std::path::Path::new(path)
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
+}
+
+/// A top-level window of the desktop as `launch_app` reuse sees it:
+/// handle (`usize` so the list can cross [`run`]), exe file name and
+/// the visibility/title facts the pick heuristic scores.
+struct RunningWindow {
+    hwnd: usize,
+    exe: String,
+    title: String,
+    visible: bool,
+}
+
+/// Every top-level window of the target desktop as [`RunningWindow`],
+/// topmost first. Unlike [`desk_windows`] there is no eligibility
+/// filter: `launch_app` reuse must also see windows that are hidden,
+/// minimized to tray or owned by an elevated process (issue #34).
+fn running_windows(agent: bool) -> Vec<RunningWindow> {
+    fn collect() -> Vec<RunningWindow> {
+        let mut out: Vec<RunningWindow> = Vec::new();
+        // SAFETY: `out` is the enum payload and stays valid for the
+        // whole synchronous EnumWindows call.
+        unsafe {
+            EnumWindows(Some(enum_running_windows), &raw mut out as LPARAM);
+        }
+        out
+    }
+    if agent {
+        run(collect).unwrap_or_default()
+    } else {
+        collect()
+    }
+}
+
+/// `EnumWindows` callback for [`running_windows`]: appends a
+/// [`RunningWindow`] for every window whose process image is readable.
+unsafe extern "system" fn enum_running_windows(hwnd: HWND, payload: LPARAM) -> i32 {
+    // SAFETY: `payload` is a *mut Vec alive for the whole enumeration;
+    // the panic guard keeps a panic from crossing the extern boundary.
+    unsafe {
+        let out = &mut *(payload as *mut Vec<RunningWindow>);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(exe) = running_exe_name(hwnd) {
+                out.push(RunningWindow {
+                    hwnd: hwnd as usize,
+                    exe,
+                    title: input::window_text(hwnd),
+                    visible: IsWindowVisible(hwnd) != 0,
+                });
+            }
+        }));
+    }
+    1
+}
+
+/// Pick the best reuse target among the windows of `name`'s process:
+/// a visible, titled window first, then one titled like the app (an
+/// app minimized to tray keeps only hidden windows), then any. Helper
+/// windows (Qt's "DDE Server Window", IME helpers) lose to both and are
+/// only used when nothing better exists - a process can own a dozen of
+/// them (issue #34).
+fn pick_reuse<'a>(
+    hits: &'a [RunningWindow],
+    name: &str,
+    stem: Option<&str>,
+) -> Option<&'a RunningWindow> {
+    let mut best: Option<&RunningWindow> = None;
+    let mut best_score = 0u8;
+    for w in hits.iter().filter(|w| w.exe == name) {
+        let titled = !w.title.trim().is_empty();
+        let names_app = stem.is_some_and(|s| !s.is_empty() && w.title.to_lowercase().contains(s));
+        let score = u8::from(w.visible) * 4 + u8::from(titled) * 2 + u8::from(names_app);
+        if score > best_score {
+            best = Some(w);
+            best_score = score;
+        }
+    }
+    best
+}
+
+/// The lower-cased stem of an executable path ("fancontrol"), used to
+/// recognize a window whose title names the app.
+fn exe_stem(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_lowercase())
+}
+
+/// The lower-cased exe file name of `hwnd`'s process, readable even for
+/// elevated processes through `PROCESS_QUERY_LIMITED_INFORMATION`.
+fn running_exe_name(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer we own.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &raw mut pid);
+    }
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `handle` is closed on every path; `buf`/`len` describe a
+    // writable buffer owned by this call.
+    unsafe {
+        let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &raw mut len);
+        CloseHandle(handle);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        exe_name(&String::from_utf16_lossy(
+            &buf[..(len as usize).min(buf.len())],
+        ))
+    }
+}
+
+/// Best-effort foreground activation of a raw `HWND` on the target
+/// desktop: runs inside the executor so the agent desktop's own
+/// foreground moves.
+fn focus_hwnd_on(agent: bool, hwnd: usize) -> Result<(), String> {
+    if agent {
+        run(move || input::focus_hwnd(hwnd)).unwrap_or_else(Err)
+    } else {
+        input::focus_hwnd(hwnd)
+    }
 }
 
 /// Eligible top-level windows of the target desktop. An enumeration
@@ -478,10 +642,15 @@ fn spawn(exe: &str, args: &[String], agent: bool) -> Result<u32, String> {
             &raw mut pi,
         );
         if ok == 0 {
-            return Err(format!(
-                "could not start `{exe}`: {}",
-                std::io::Error::last_os_error()
-            ));
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) {
+                return Err(format!(
+                    "`{exe}` requires elevation: approve the UAC prompt by hand \
+                     or start it as administrator - if it is already running \
+                     elevated, `launch_app` reuse focuses its window"
+                ));
+            }
+            return Err(format!("could not start `{exe}`: {err}"));
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -790,5 +959,34 @@ mod tests {
         assert!(reuse_candidate(true, "C:\\Windows\\System32\\mspaint.exe", &windows).is_none());
         assert!(reuse_candidate(false, "C:\\Windows\\System32\\notepad.exe", &windows).is_none());
         assert!(reuse_candidate(true, "", &windows).is_none());
+    }
+
+    #[test]
+    fn pick_reuse_prefers_visible_then_app_titled_windows() {
+        let w = |hwnd: usize, exe: &str, title: &str, visible: bool| RunningWindow {
+            hwnd,
+            exe: exe.to_string(),
+            title: title.to_string(),
+            visible,
+        };
+        // FanControl's real case: a hidden DDE helper first in z-order
+        // then the hidden titled window - the titled app window wins.
+        let hits = [
+            w(1, "other.exe", "Elsewhere", true),
+            w(2, "fancontrol.exe", "DDE Server Window", false),
+            w(3, "fancontrol.exe", "FanControl", false),
+            w(4, "fancontrol.exe", "", false),
+        ];
+        let pick = pick_reuse(&hits, "fancontrol.exe", Some("fancontrol"));
+        assert_eq!(pick.map(|w| w.hwnd), Some(3));
+        // A visible window beats a hidden one even without a title match.
+        let hits2 = [w(2, "app.exe", "App", false), w(5, "app.exe", "", true)];
+        assert_eq!(
+            pick_reuse(&hits2, "app.exe", Some("app")).map(|w| w.hwnd),
+            Some(5)
+        );
+        // Anonymous windows never qualify; neither do other exes.
+        assert!(pick_reuse(&[w(6, "app.exe", "", false)], "app.exe", Some("app")).is_none());
+        assert!(pick_reuse(&hits, "chrome.exe", Some("chrome")).is_none());
     }
 }
