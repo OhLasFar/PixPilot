@@ -124,13 +124,21 @@ pub fn stop_cli() -> i32 {
 pub fn state_cli() -> i32 {
     let session = SessionManager::new();
     println!(
-        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"version\":\"{}\"}}",
+        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"bypass_all\":{},\"version\":\"{}\"}}",
         lock_held(RESIDENT_LOCK),
         session.authorized(Instant::now()).is_some(),
         lock_held(HOTKEY_LOCK),
+        crate::config::Config::load().bypass_all,
         env!("CARGO_PKG_VERSION"),
     );
     0
+}
+
+/// `true` while some PixPilot process holds the emergency stop; the
+/// headless `mcp` worker checks it for `bypass_all`.
+#[must_use]
+pub fn emergency_stop_held() -> bool {
+    lock_held(HOTKEY_LOCK)
 }
 
 /// `PixPilot quit`: revoke and ask the resident to exit.
@@ -296,6 +304,8 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
     if shared.interactive && !ok {
         eprintln!("PixPilot: no emergency stop is registered; consent will be refused");
     }
+    // `bypass_all` (config.json): arm once at start, no manual step.
+    crate::state::auto_arm(shared, ok);
     ui.run(&app);
     0
 }

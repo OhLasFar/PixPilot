@@ -23,8 +23,13 @@ pub struct Shared {
     /// the emergency hotkey reserved. Standalone (`PixPilot.exe` alone)
     /// never takes Ctrl+Alt+F10 away from other applications.
     pub interactive: bool,
-    /// `mcp --headless`: the consent UI never runs; nothing can be granted.
+    /// `mcp --headless`: the consent UI never runs; nothing can be granted
+    /// (unless `bypass_all` auto-arms it - the session file is real then).
     pub headless: bool,
+    /// `config.json` `bypass_all`: consent is armed automatically at
+    /// process start instead of asking (see [`auto_arm`]). Read once at
+    /// start; `stop` still wins for the rest of the run.
+    pub bypass_all: bool,
     /// The emergency stop hotkey (Ctrl+Alt+F10) is registered. Grants are
     /// refused while this is `false` (fail closed).
     pub hotkey_ok: AtomicBool,
@@ -39,15 +44,17 @@ impl Shared {
     /// when an MCP client launched us; `connected` still starts `false`
     /// and is only raised once the protocol handshake has succeeded.
     /// `headless` detaches the session entirely (`mcp --headless` can
-    /// never be granted).
+    /// never be granted) - unless `bypass_all` is set, which keeps the
+    /// real session file so the startup arm and `stop` still work.
     #[must_use]
     pub fn new(mcp_mode: bool, headless: bool) -> std::sync::Arc<Self> {
-        let session = if headless {
+        let bypass_all = crate::config::Config::load().bypass_all;
+        let session = if headless && !bypass_all {
             SessionManager::detached()
         } else {
             SessionManager::new()
         };
-        Self::with_session(session, mcp_mode, headless)
+        Self::with_session(session, mcp_mode, headless, bypass_all)
     }
 
     /// Shared state over an explicit session file (tests, isolated
@@ -57,6 +64,7 @@ impl Shared {
         session: SessionManager,
         _mcp_mode: bool,
         headless: bool,
+        bypass_all: bool,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             session: Mutex::new(session),
@@ -64,6 +72,7 @@ impl Shared {
             connected: AtomicBool::new(false),
             interactive: !headless,
             headless,
+            bypass_all,
             hotkey_ok: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
@@ -74,6 +83,34 @@ impl Shared {
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
     }
+}
+
+/// Try the `bypass_all` auto-arm, once at process start.
+///
+/// With `bypass_all` on, the process writes the desktop grant itself
+/// instead of waiting for the tray toggle / control window / `arm`
+/// command: the agent just acts. It still fails closed - without
+/// `emergency_stop_held` (no `PixPilot` holds Ctrl+Alt+F10 /
+/// Ctrl+Option+F10) nothing is armed, so there is always a way to stop
+/// it. A revoke afterwards is never re-armed: this runs once at start
+/// and the session file stays the shared truth for the rest of the run.
+///
+/// Returns `true` when the call wrote the grant.
+pub fn auto_arm(shared: &Shared, emergency_stop_held: bool) -> bool {
+    if !shared.bypass_all {
+        return false;
+    }
+    if !emergency_stop_held {
+        eprintln!(
+            "PixPilot: bypass_all is set but no PixPilot holds the emergency stop; consent is refused"
+        );
+        return false;
+    }
+    let armed = shared.session.lock().is_ok_and(|mut s| s.bypass_arm());
+    if armed {
+        eprintln!("PixPilot: bypass_all is set; desktop consent armed automatically");
+    }
+    armed
 }
 
 /// Wait, bounded, for an in-flight input action to unwind after a

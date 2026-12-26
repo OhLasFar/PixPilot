@@ -11,7 +11,9 @@
 //!
 //! Consent is a single Desktop grant in `session.json`, armed from the
 //! tray, the control window or the `PixPilot.exe arm` command (PixTray's
-//! Extensions page runs it; the emergency-hotkey check still applies).
+//! Extensions page runs it; the emergency-hotkey check still applies) -
+//! or automatically at start when `config.json` sets `bypass_all`
+//! ([`crate::state::auto_arm`]; the hotkey check still applies).
 //! Cross-process control travels through request files in `session_dir()`
 //! plus the CLI: a hidden window cannot be found reliably across
 //! processes, so `arm`, `stop`, `state` and `quit` are the contract.
@@ -224,6 +226,9 @@ pub fn run(shared: &Arc<Shared>, mode: Mode) -> i32 {
     if shared.interactive && !hotkey && !mutex_held(HOTKEY_MUTEX) {
         eprintln!("PixPilot: cannot register emergency stop Ctrl+Alt+F10; consent will be refused");
     }
+    // `bypass_all` (config.json): arm once at start, no manual step.
+    // Still fails closed while no PixPilot holds the emergency stop.
+    crate::state::auto_arm(shared, hotkey_available());
 
     if mode == Mode::Resident {
         tray_build();
@@ -287,10 +292,11 @@ pub fn stop_cli() -> i32 {
 pub fn state_cli() -> i32 {
     let session = SessionManager::new();
     println!(
-        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"version\":\"{}\"}}",
+        "{{\"running\":{},\"armed\":{},\"hotkey\":{},\"bypass_all\":{},\"version\":\"{}\"}}",
         mutex_held(RESIDENT_MUTEX),
         session.authorized(Instant::now()).is_some(),
         mutex_held(HOTKEY_MUTEX),
+        crate::config::Config::load().bypass_all,
         env!("CARGO_PKG_VERSION"),
     );
     0
@@ -377,6 +383,14 @@ fn exe_path() -> String {
 /// PixPilot (the emergency stop is the consent's non-negotiable stop).
 fn hotkey_available() -> bool {
     hotkey_owned() || mutex_held(HOTKEY_MUTEX)
+}
+
+/// `true` while some PixPilot process holds the emergency stop. Unlike
+/// [`hotkey_available`] it does not read the UI thread's ownership flag,
+/// so the headless `mcp` worker can call it for `bypass_all`.
+#[must_use]
+pub fn emergency_stop_held() -> bool {
+    mutex_held(HOTKEY_MUTEX)
 }
 
 fn hotkey_owned() -> bool {

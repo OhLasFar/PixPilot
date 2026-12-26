@@ -4,7 +4,9 @@
 //! single local toggle (tray icon or control window) and is always the
 //! same grant: the whole desktop, until the user stops it with
 //! Ctrl+Alt+F10, the banner, the tray, the control window or the `stop`
-//! tool. There is no timer and no per-window scoping.
+//! tool. There is no timer and no per-window scoping. With `bypass_all`
+//! in `config.json` ([`crate::config`]) the process arms the grant itself
+//! at start; the stops are unchanged.
 //!
 //! The grant lives in `session.json` under `%LOCALAPPDATA%\PixPilot` so a
 //! resident tray instance and any `mcp` child process see the same truth.
@@ -216,6 +218,25 @@ impl SessionManager {
             return self.store(Disk::Revoked);
         }
         false
+    }
+
+    /// The `bypass_all` startup arm: write the desktop grant with no
+    /// manual step. A live grant is kept as is (a second `PixPilot` must
+    /// not churn the generation other processes captured); a revoked or
+    /// absent file is armed: a revoke ends the run that wrote it and a
+    /// process start is a new run.
+    ///
+    /// Call once at process start only - calling it after a `stop` in
+    /// the same run would re-arm over the user's stop. Returns `false`
+    /// when a grant was already live or the write failed (a detached
+    /// manager can never arm).
+    pub fn bypass_arm(&mut self) -> bool {
+        if self.authorized(Instant::now()).is_some() {
+            return false;
+        }
+        self.store(Disk::Active {
+            generation: Self::new_generation(),
+        })
     }
 
     /// Check whether `scope` is currently authorized.
@@ -433,5 +454,120 @@ mod tests {
         std::fs::write(dir.join("session.json.tmp"), "{torn").unwrap();
         assert!(m.is_desktop_authorized(Instant::now()));
         cleanup(&dir);
+    }
+
+    #[test]
+    fn bypass_arm_grants_the_desktop() {
+        let (mut m, dir) = mgr("bypass");
+        assert!(m.bypass_arm());
+        assert!(m.is_desktop_authorized(Instant::now()));
+        let g = m.authorized(Instant::now()).unwrap();
+        assert_eq!(g.scope, GrantScope::Desktop);
+        assert_eq!(g.remaining, None);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn bypass_arm_never_churns_a_live_grant() {
+        let (mut m, dir) = mgr("bypass-live");
+        m.grant(&GrantScope::Desktop, None, Instant::now());
+        let g = m.authorized(Instant::now()).unwrap().generation;
+        assert!(!m.bypass_arm());
+        assert_eq!(m.authorized(Instant::now()).unwrap().generation, g);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_revoke_still_wins_over_bypass() {
+        let (mut m, dir) = mgr("bypass-stop");
+        m.bypass_arm();
+        assert!(m.revoke());
+        // Within the run nothing re-arms: bypass_arm is a startup call.
+        assert_eq!(
+            m.check(&GrantScope::Desktop, Instant::now()),
+            Err(Denial::Revoked)
+        );
+        assert!(m.authorized(Instant::now()).is_none());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_new_start_re_arms_over_a_stale_revoke() {
+        let (mut m, dir) = mgr("bypass-restart");
+        m.bypass_arm();
+        m.revoke();
+        // The revoked file ends the run that wrote it; the next process
+        // start is a new run and arms again.
+        assert!(m.bypass_arm());
+        assert!(m.is_desktop_authorized(Instant::now()));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn a_detached_manager_never_bypass_arms() {
+        let mut m = SessionManager::detached();
+        assert!(!m.bypass_arm());
+        assert!(m.authorized(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn auto_arm_needs_the_flag_and_the_stop() {
+        use crate::state::{self, Shared};
+        let dir = std::env::temp_dir()
+            .join("pixpilot-session-test")
+            .join(format!("auto-arm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // bypass_all off: auto_arm is a no-op even with the stop held.
+        let off = Shared::with_session(
+            SessionManager::at(dir.join("session.json")),
+            true,
+            false,
+            false,
+        );
+        assert!(!state::auto_arm(&off, true));
+        // bypass_all on but no emergency stop: refused (fail closed).
+        let on = Shared::with_session(
+            SessionManager::at(dir.join("session.json")),
+            true,
+            false,
+            true,
+        );
+        assert!(!state::auto_arm(&on, false));
+        assert!(
+            on.session
+                .lock()
+                .unwrap()
+                .authorized(Instant::now())
+                .is_none()
+        );
+        // Flag + stop held: the startup arm writes the grant.
+        assert!(state::auto_arm(&on, true));
+        let g = on
+            .session
+            .lock()
+            .unwrap()
+            .authorized(Instant::now())
+            .unwrap()
+            .generation;
+        // A second startup-style call keeps the live grant.
+        assert!(!state::auto_arm(&on, true));
+        assert_eq!(
+            on.session
+                .lock()
+                .unwrap()
+                .authorized(Instant::now())
+                .unwrap()
+                .generation,
+            g
+        );
+        // A stop then wins for the rest of the run.
+        on.session.lock().unwrap().revoke();
+        assert!(
+            !on.session
+                .lock()
+                .unwrap()
+                .is_desktop_authorized(Instant::now())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

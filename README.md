@@ -14,8 +14,9 @@ macOS 11 or later, Apple silicon and Intel (see [macOS](#macos)).
 
 ## Consent model
 
-PixPilot never grants control on its own. Agent control exists only when
-both of these hold at once:
+By default PixPilot never grants control on its own (see
+[`bypass_all`](#skipping-the-manual-arm-bypass_all) for the opt-out).
+Agent control exists only when both of these hold at once:
 
 - the local user armed **Agent control** (the tray toggle or the control
   window switch). Consent is always the whole desktop on every monitor,
@@ -32,6 +33,41 @@ PixPilot ends it.
 While armed, the pink top banner (click = stop, right-click = move to
 the other corner) and the tray icon in its hot state are always on
 screen.
+
+### Skipping the manual arm (`bypass_all`)
+
+Set `bypass_all` in `%LOCALAPPDATA%\PixPilot\config.json` to make every
+PixPilot process arm consent itself at start - the agent acts with no
+**Agent control** step at all:
+
+```json
+{
+  "bypass_all": true
+}
+```
+
+`config.json` sits next to `session.json` (`$XDG_STATE_HOME/PixPilot`,
+default `~/.local/state/PixPilot`, on Linux; `~/Library/Application
+Support/PixPilot` on macOS). The file is optional; a missing or partial
+file keeps the default (`false`).
+
+Two rules still hold under `bypass_all`:
+
+- Arming still fails closed: some interactive PixPilot (the tray
+  resident or a `PixPilot mcp` child) must hold the emergency stop, so
+  there is always a way to stop it. A lone `PixPilot mcp --headless` is
+  refused.
+- Stop still wins: **Ctrl+Alt+F10**, the banner, the `stop` tool or
+  `PixPilot.exe stop` end consent for the rest of the run. The next
+  PixPilot start arms again.
+
+**Security tradeoff**: with `bypass_all` on, any MCP client that can
+launch PixPilot acts on your desktop with no manual arming step and no
+extra prompt. Enable it only on machines where you accept that. OS-level
+dialogs are outside PixPilot's reach and still apply: macOS
+Accessibility and Screen Recording permissions, and the Wayland
+"allow remote control" dialog, are enforced by the OS and cannot be
+bypassed.
 
 ### The agent cursor
 
@@ -114,7 +150,9 @@ pwsh scripts/mcp_smoke.ps1   # after cargo build --release
    `PixPilot.exe mcp` serves MCP over stdio with the banner / cursor /
    hotkey sidecar, and never opens the control window itself;
    `mcp --headless` runs the server with no UI at all (used by CI).
-3. Flip **Agent control** on (tray menu or control window). The armed
+3. Flip **Agent control** on (tray menu or control window) - or skip
+   this step entirely with [`bypass_all`](#skipping-the-manual-arm-bypass_all).
+   The armed
    state is shared: an agent can connect or reconnect any time and sees
    the same consent.
 4. Stop any time: the banner click, the tray toggle, the control-window
@@ -130,7 +168,7 @@ page drives these; anything local can too.
 | --- | --- |
 | `PixPilot.exe arm` | grant desktop consent; fails unless an interactive PixPilot holds the Ctrl+Alt+F10 emergency stop |
 | `PixPilot.exe stop` | revoke consent (idempotent) |
-| `PixPilot.exe state` | print `{"running":..,"armed":..,"hotkey":..,"version":".."}` on stdout |
+| `PixPilot.exe state` | print `{"running":..,"armed":..,"hotkey":..,"bypass_all":..,"version":".."}` on stdout |
 | `PixPilot.exe quit` | ask the resident to exit |
 
 A second `PixPilot.exe` launch while a resident runs asks it to open the
