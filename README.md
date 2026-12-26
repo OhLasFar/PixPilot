@@ -143,7 +143,7 @@ settings surface and exits.
 | `status` | none | consent/session state plus the agent cursor's identity; never needs a grant |
 | `set_cursor` | `name`, `color`, `style` (all optional) | names and styles the agent's own cursor; needs no grant; the user's `cursor.json` pins win |
 | `use_desktop` | `desktop`: `user` or `agent` | where the agent works: your desktop (default) or the hidden agent desktop |
-| `launch_app` | `app`, `args` (optional) | starts an app on the agent desktop (`notepad`, `msedge`, a full path) and returns its windows |
+| `launch_app` | `app`, `args` (optional), `reuse` (optional, default `true`) | starts an app on the active desktop (`notepad`, `msedge`, a full path) and returns its windows; `reuse` focuses the window it already has there instead of starting another process (`false` forces a new one) |
 | `stop` | none | ends the armed state immediately |
 | `windows` | none | eligible windows for background targeting: `id`, title, app, client origin and size, `focused` |
 | `elements` | `window` or `x`+`y` (both optional) | numbered UI Automation tree as text (`#N Type "name" [rect] [patterns]`); no argument dumps the whole desktop. For models without vision: `windows` -> `elements` -> `click` with `element`=#N |
