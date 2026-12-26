@@ -34,7 +34,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -51,6 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_TRANSPARENT,
 };
+
+use crate::input;
 
 /// The shared agent desktop's name inside `WinSta0`.
 pub const DESKTOP_NAME: &str = "PixPilotAgent";
@@ -287,27 +289,181 @@ fn quote(arg: &str) -> String {
     out
 }
 
-/// Launch `app` with `args` on the agent desktop; returns the process id
-/// and the resolved executable.
-pub fn launch(app: &str, args: &[String]) -> Result<(u32, String), String> {
-    desk()?;
+/// What `launch_app` reports back.
+pub enum LaunchOutcome {
+    /// An existing window already running the resolved executable was
+    /// focused; no new process was started.
+    Reused {
+        /// Resolved executable path.
+        exe: String,
+        /// The reused window, re-snapshotted after the focus attempt.
+        window: input::Window,
+        /// Every eligible window on the target desktop afterwards.
+        windows: Vec<input::Window>,
+        /// Why the foreground request did not take, when it did not.
+        note: Option<String>,
+    },
+    /// A new process was spawned on the target desktop.
+    Started {
+        /// The spawned process id.
+        pid: u32,
+        /// Resolved executable path.
+        exe: String,
+        /// A new window appeared on the target desktop in time.
+        appeared: bool,
+        /// Every eligible window on the target desktop afterwards.
+        windows: Vec<input::Window>,
+    },
+}
+
+/// Launch `app` on the active desktop: the agent desktop while
+/// `use_desktop agent` is set, the user's own desktop otherwise.
+///
+/// With `reuse` (the tool's default) an eligible window already owned
+/// by the resolved executable is focused and returned instead of a new
+/// process being spawned. The check enumerates the same desktop the
+/// launch would target, so an empty agent desktop always falls through
+/// to a real spawn; `reuse: false` always spawns.
+pub fn launch_or_focus(app: &str, args: &[String], reuse: bool) -> Result<LaunchOutcome, String> {
+    let agent = active();
+    if agent {
+        desk()?;
+        executor()?;
+    }
     let exe = resolve_app(app)?;
-    let mut cmdline = quote(&exe);
+    if let Some(w) = reuse_candidate(reuse, &exe, &desk_windows(agent)) {
+        let id = w.id.clone();
+        let focus = focus_on(agent, &id);
+        let windows = desk_windows(agent);
+        if let Some(found) = windows.iter().find(|w| w.id == id) {
+            let window = found.clone();
+            return Ok(LaunchOutcome::Reused {
+                exe,
+                window,
+                windows,
+                note: focus.err(),
+            });
+        }
+        // The matched window vanished between match and focus: fall
+        // through to a real launch.
+    }
+    spawn_and_wait(agent, &exe, args)
+}
+
+/// The reuse decision, pure and desktop-free for tests: only with
+/// `reuse` on, and only when a top-level window already runs the
+/// resolved executable - the topmost such window wins.
+fn reuse_candidate<'a>(
+    reuse: bool,
+    exe: &str,
+    windows: &'a [input::Window],
+) -> Option<&'a input::Window> {
+    if !reuse {
+        return None;
+    }
+    windows.iter().find(|w| same_app(exe, &w.app))
+}
+
+/// The reuse heuristic: a window counts as the same app when its
+/// process image has the same executable file name as the resolved
+/// launch target, compared case-insensitively. File names are the
+/// stable key: the resolved path and the running image path can differ
+/// in form (8.3 segments, casing).
+fn same_app(exe: &str, window_app: &str) -> bool {
+    match (exe_name(exe), exe_name(window_app)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The lower-cased file name of an executable path.
+fn exe_name(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+}
+
+/// Eligible top-level windows of the target desktop. An enumeration
+/// failure degrades to "no windows" and never blocks a launch.
+fn desk_windows(agent: bool) -> Vec<input::Window> {
+    if agent {
+        run(input::windows).unwrap_or_default()
+    } else {
+        input::windows()
+    }
+}
+
+/// Best-effort foreground activation of `id` on the target desktop:
+/// `focus` runs inside the executor so the agent desktop's own
+/// foreground moves.
+fn focus_on(agent: bool, id: &str) -> Result<(), String> {
+    if agent {
+        let id = id.to_string();
+        run(move || input::focus(&id)).unwrap_or_else(Err)
+    } else {
+        input::focus(id)
+    }
+}
+
+/// Spawn `exe` on the target desktop, wait (bounded) for the app's
+/// first window and list the desktop's eligible windows afterwards.
+fn spawn_and_wait(agent: bool, exe: &str, args: &[String]) -> Result<LaunchOutcome, String> {
+    // Snapshots before spawning so even a fast first window is noticed.
+    let running_before = if agent { window_pids() } else { Vec::new() };
+    let known_ids: Vec<String> = if agent {
+        Vec::new()
+    } else {
+        input::windows().into_iter().map(|w| w.id).collect()
+    };
+    let pid = spawn(exe, args, agent)?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut appeared = false;
+    while Instant::now() < deadline {
+        let new_window = if agent {
+            let now = window_pids();
+            now.contains(&pid) || now.iter().any(|p| !running_before.contains(p))
+        } else {
+            input::windows().iter().any(|w| !known_ids.contains(&w.id))
+        };
+        if new_window {
+            appeared = true;
+            // Let the window finish rendering before reporting.
+            std::thread::sleep(Duration::from_millis(400));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(LaunchOutcome::Started {
+        pid,
+        exe: exe.to_string(),
+        appeared,
+        windows: desk_windows(agent),
+    })
+}
+
+/// Spawn `exe` with `args` on the chosen desktop; returns the process
+/// id. The agent desktop is named in `STARTUPINFOW::lpDesktop`; on the
+/// user's desktop it stays null so the child inherits this process's
+/// own desktop.
+fn spawn(exe: &str, args: &[String], agent: bool) -> Result<u32, String> {
+    let mut cmdline = quote(exe);
     for a in args {
         cmdline.push(' ');
         cmdline.push_str(&quote(a));
     }
     let mut cmd: Vec<u16> = cmdline.encode_utf16().chain(Some(0)).collect();
-    let exe_w = wide(&exe);
-    let mut desktop = wide(&format!("WinSta0\\{DESKTOP_NAME}"));
-    let dir = std::path::Path::new(&exe)
+    let exe_w = wide(exe);
+    let mut desktop = agent.then(|| wide(&format!("WinSta0\\{DESKTOP_NAME}")));
+    let dir = std::path::Path::new(exe)
         .parent()
         .map(|p| wide(&p.to_string_lossy()));
     // SAFETY: zeroed POD structs; every pointer outlives the call.
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
-        si.lpDesktop = desktop.as_mut_ptr();
+        si.lpDesktop = desktop
+            .as_mut()
+            .map_or(std::ptr::null_mut(), Vec::as_mut_ptr);
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
         let ok = CreateProcessW(
             exe_w.as_ptr(),
@@ -329,7 +485,7 @@ pub fn launch(app: &str, args: &[String]) -> Result<(u32, String), String> {
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        Ok((pi.dwProcessId, exe))
+        Ok(pi.dwProcessId)
     }
 }
 
@@ -590,5 +746,49 @@ mod tests {
     fn system_apps_resolve_from_path() {
         let found = resolve_app("cmd").expect("cmd.exe on PATH");
         assert!(found.to_lowercase().ends_with("cmd.exe"));
+    }
+
+    #[test]
+    fn same_app_compares_executable_file_names() {
+        assert!(same_app("C:\\a\\App.exe", "D:\\b\\app.EXE"));
+        assert!(!same_app("C:\\a\\app.exe", "C:\\a\\other.exe"));
+        assert!(!same_app("C:\\a\\app.exe", "app"));
+        assert!(!same_app("", "C:\\a\\app.exe"));
+    }
+
+    #[test]
+    fn reuse_candidate_matches_same_executable_only_when_enabled() {
+        let w = |id: &str, app: &str| input::Window {
+            id: id.to_string(),
+            title: String::from("t"),
+            app: app.to_string(),
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            focused: false,
+        };
+        let windows = [
+            w(
+                "a",
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            ),
+            w("b", "C:\\Windows\\System32\\notepad.exe"),
+        ];
+        // The heuristic keys on the executable file name, compared
+        // case-insensitively, so a resolved path in any form still
+        // matches the running image.
+        let hit = reuse_candidate(
+            true,
+            "c:\\progra~1\\google\\chrome\\application\\CHROME.EXE",
+            &windows,
+        );
+        assert_eq!(hit.map(|w| w.id.as_str()), Some("a"));
+        assert!(reuse_candidate(true, "C:\\Windows\\System32\\notepad.exe", &windows).is_some());
+        // No matching window, `reuse: false`, or a target without a
+        // file name all fall back to a fresh launch.
+        assert!(reuse_candidate(true, "C:\\Windows\\System32\\mspaint.exe", &windows).is_none());
+        assert!(reuse_candidate(false, "C:\\Windows\\System32\\notepad.exe", &windows).is_none());
+        assert!(reuse_candidate(true, "", &windows).is_none());
     }
 }

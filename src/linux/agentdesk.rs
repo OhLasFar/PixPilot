@@ -27,7 +27,38 @@ where
     Ok(f())
 }
 
-pub fn launch(_app: &str, _args: &[String]) -> Result<(u32, String), String> {
+/// Same contract as the Windows implementation; never produced here.
+pub enum LaunchOutcome {
+    /// An existing window was focused; no new process was started.
+    Reused {
+        /// Resolved executable path.
+        exe: String,
+        /// The reused window.
+        window: crate::input::Window,
+        /// Every eligible window on the target desktop.
+        windows: Vec<crate::input::Window>,
+        /// Why the foreground request did not take.
+        note: Option<String>,
+    },
+    /// A new process was spawned.
+    Started {
+        /// The spawned process id.
+        pid: u32,
+        /// Resolved executable path.
+        exe: String,
+        /// A new window appeared in time.
+        appeared: bool,
+        /// Every eligible window on the target desktop.
+        windows: Vec<crate::input::Window>,
+    },
+}
+
+/// `launch_app` is only implemented on Windows for now.
+pub fn launch_or_focus(
+    _app: &str,
+    _args: &[String],
+    _reuse: bool,
+) -> Result<LaunchOutcome, String> {
     Err(UNSUPPORTED.to_owned())
 }
 
