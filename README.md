@@ -27,12 +27,12 @@ Agent control exists only when both of these hold at once:
 The armed state lives in `%LOCALAPPDATA%\PixPilot\session.json` so the
 resident tray instance and every `PixPilot.exe mcp` child see the same
 truth. A client disconnect never revokes it; **Stop** (tray, control
-window, the pink banner, the `stop` tool), **Ctrl+Alt+F10**, or quitting
+window, the `stop` tool), **Ctrl+Alt+F10**, or quitting
 PixPilot ends it.
 
-While armed, the pink top banner (click = stop, right-click = move to
-the other corner) and the tray icon in its hot state are always on
-screen.
+While armed, the tray icon is the armed-state indicator: it flips to
+its hot state (hot pink tile with a white dot) and its tooltip reads
+"agent control ON".
 
 ### Skipping the manual arm (`bypass_all`)
 
@@ -57,7 +57,7 @@ Two rules still hold under `bypass_all`:
   resident or a `PixPilot mcp` child) must hold the emergency stop, so
   there is always a way to stop it. A lone `PixPilot mcp --headless` is
   refused.
-- Stop still wins: **Ctrl+Alt+F10**, the banner, the `stop` tool or
+- Stop still wins: **Ctrl+Alt+F10**, the `stop` tool or
   `PixPilot.exe stop` end consent for the rest of the run. The next
   PixPilot start arms again.
 
@@ -147,7 +147,7 @@ pwsh scripts/mcp_smoke.ps1   # after cargo build --release
    }
    ```
 
-   `PixPilot.exe mcp` serves MCP over stdio with the banner / cursor /
+   `PixPilot.exe mcp` serves MCP over stdio with the cursor /
    hotkey sidecar, and never opens the control window itself;
    `mcp --headless` runs the server with no UI at all (used by CI).
 3. Flip **Agent control** on (tray menu or control window) - or skip
@@ -155,7 +155,7 @@ pwsh scripts/mcp_smoke.ps1   # after cargo build --release
    The armed
    state is shared: an agent can connect or reconnect any time and sees
    the same consent.
-4. Stop any time: the banner click, the tray toggle, the control-window
+4. Stop any time: the tray toggle, the control-window
    switch, the `stop` tool, or **Ctrl+Alt+F10** from anywhere.
 
 ## Control contract (for PixTray or any local UI)
@@ -312,8 +312,8 @@ action, and `windows` only lists XWayland windows.
 
 Differences from Windows, for now:
 - No tray icon or control window: arm with `PixPilot arm` (or from
-  PixTray). The banner, Ctrl+Alt+F10 and the `stop` tool work as on
-  Windows.
+  PixTray). The pink banner is the armed indicator; Ctrl+Alt+F10 and
+  the `stop` tool work as on Windows.
 - `window` and `background` targets use real input at that window's
   position (X11 apps refuse synthetic events): the pointer moves, then
   comes back when `preserve_pointer` is on.

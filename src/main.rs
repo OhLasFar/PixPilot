@@ -7,7 +7,7 @@
 //!   page when `PixTray` is installed, `PixPilot`'s own control window
 //!   otherwise; closing it never quits.
 //! - `PixPilot.exe mcp`: launched by an MCP client. Serves the real MCP
-//!   on stdio plus the banner / cursor-ring / Ctrl+Alt+F10 sidecar in the
+//!   on stdio plus the cursor-ring / Ctrl+Alt+F10 sidecar in the
 //!   same process. It never opens the control window (issue #1): consent
 //!   is armed through the resident instance or the tray icon - or by the
 //!   process itself at start when `bypass_all` is set. The client

@@ -9,7 +9,7 @@
 //! - [`state`]: state shared between the UI thread and the MCP worker.
 //! - [`control`]: the tray-resident consent shell (the only place a
 //!   session can be armed), the on-demand `WebView2` control window, the
-//!   always-on-top activity banner and the Ctrl+Alt+F10 emergency stop.
+//!   tray-icon armed-state indicator and the Ctrl+Alt+F10 emergency stop.
 //! - [`fx`]: the painted tray icons.
 //! - [`cursor`]: the agent's own on-screen cursor (name tag, colour,
 //!   style) that glides to each action; the user's pointer stays theirs.

@@ -3,7 +3,7 @@
 //! Disabled by default: no file means nothing is authorized. Consent is a
 //! single local toggle (tray icon or control window) and is always the
 //! same grant: the whole desktop, until the user stops it with
-//! Ctrl+Alt+F10, the banner, the tray, the control window or the `stop`
+//! Ctrl+Alt+F10, the tray, the control window or the `stop`
 //! tool. There is no timer and no per-window scoping. With `bypass_all`
 //! in `config.json` ([`crate::config`]) the process arms the grant itself
 //! at start; the stops are unchanged.

@@ -2,8 +2,9 @@
 //! sidecar UI) around a hidden message window. The same three surfaces
 //! always apply while the session file is armed:
 //! - the tray icon (resident mode): toggle agent control, open the
-//!   settings surface, quit.
-//! - the always-on-top banner: click to stop, right-click to move.
+//!   settings surface, quit. It is also the armed-state indicator: hot
+//!   pink with a white dot and an "agent control ON" tooltip while
+//!   armed, dim otherwise.
 //! - the agent cursor (`crate::cursor`, `mcp` children only): the
 //!   agent's own pointer with its name tag, gliding to every action
 //!   while the user's pointer stays theirs; hidden when consent ends.
@@ -45,7 +46,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 
 use crate::session::{ActiveGrant, GrantScope, SessionManager, session_dir};
 use crate::state::Shared;
@@ -56,8 +57,6 @@ const CLASS: &str = "PixPilotControl";
 /// Hidden message window classes: resident vs mcp child (a second
 /// instance must find the resident's window, not a child's).
 const MSG_CLASS: [&str; 2] = ["PixPilotMsg", "PixPilotAgentMsg"];
-/// Always-on-top indicator window class.
-const INDICATOR_CLASS: &str = "PixPilotIndicator";
 /// `RegisterHotKey` id for the emergency stop.
 const HOTKEY_ID: i32 = 1;
 /// Timers on the message window.
@@ -77,15 +76,13 @@ const RESIDENT_MUTEX: &str = "Local\\PixPilotResident";
 /// Whoever successfully registers Ctrl+Alt+F10 marks this: consent is
 /// only meaningful while some PixPilot holds the emergency stop.
 const HOTKEY_MUTEX: &str = "Local\\PixPilotHotkey";
-/// The process drawing the banner (only one at a time).
-const FX_MUTEX: &str = "Local\\PixPilotFx";
 
 /// How this process should surface the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// `PixPilot.exe`: tray icon + everything. Single instance.
     Resident,
-    /// `PixPilot.exe mcp`: banner + hotkey + cursor, no tray icon, the
+    /// `PixPilot.exe mcp`: hotkey + cursor, no tray icon, the
     /// control window only opens when the user asks for it through a
     /// resident instance (issue #1: the mcp child never pops a window).
     Agent,
@@ -93,14 +90,7 @@ pub enum Mode {
 
 thread_local! {
     static SHARED: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
-    /// Banner window handle, created lazily.
-    static INDICATOR: Cell<isize> = const { Cell::new(0) };
-    static FRENCH: Cell<bool> = const { Cell::new(false) };
-    /// Banner side: -1 left, 1 right.
-    static INDICATOR_SIDE: Cell<i32> = const { Cell::new(1) };
-    /// This process owns the banner.
-    static FX_OWNER: Cell<bool> = const { Cell::new(false) };
-    /// Handles of the three named mutexes this process may hold.
+    /// Handles of the two named mutexes this process may hold.
     static MUTEXES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     /// The control window handle (webview), 0 while closed.
     static WINDOW: Cell<isize> = const { Cell::new(0) };
@@ -114,8 +104,6 @@ thread_local! {
         const { RefCell::new(None) };
     /// This process registered Ctrl+Alt+F10.
     static HOTKEY_OWNED: Cell<bool> = const { Cell::new(false) };
-    /// The FX mutex handle, when this process draws the banner.
-    static FX_MUTEX_H: Cell<isize> = const { Cell::new(0) };
     /// Last armed state pushed into the tray visuals.
     static TRAY_ARMED: Cell<Option<bool>> = const { Cell::new(None) };
 }
@@ -329,14 +317,12 @@ fn teardown(shared: &Shared, mode: Mode) {
         revoke(shared);
         crate::elevated::mark_resident(false);
     }
-    indicator_destroy();
     crate::cursor::shutdown();
     crate::agentdesk::show_user();
     webhost::destroy();
     if hotkey_owned() {
         unregister_hotkey(msg);
     }
-    release_fx_mutex();
     release_mutexes();
     TRAY.with(|t| t.borrow_mut().take());
     if msg != 0 {
@@ -427,10 +413,10 @@ fn arm() -> Result<(), String> {
     }
 }
 
-/// Revoke the session if one is active; refreshes the FX surfaces.
+/// Revoke the session if one is active; refreshes the visible state.
 fn revoke(sh: &Shared) -> bool {
     let changed = sh.session.lock().is_ok_and(|mut s| s.revoke());
-    refresh_fx(sh);
+    refresh_state(sh);
     changed
 }
 
@@ -539,7 +525,7 @@ fn poll_tick() {
     if take_request(UI_REQUEST) {
         open_settings();
     }
-    refresh_fx(&sh);
+    refresh_state(&sh);
     tray_poll(&sh);
     post_state();
 }
@@ -563,260 +549,18 @@ fn on_app() {
     post_state();
 }
 
-// ---- banner (the FX surface) + agent cursor visibility -----------------------
+// ---- armed-state surfaces + agent cursor visibility ----------------------
 
-/// Show the banner while the session file is
-/// armed. Exactly one process draws them (FX_MUTEX); when no PixPilot
-/// holds it we try to take it.
-fn refresh_fx(sh: &Shared) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SetWindowPos, ShowWindow,
-    };
-    let armed = current_grant(sh).is_some();
-    // Every agent owns its cursor, whoever draws the banner.
-    if !armed {
-        crate::cursor::hide();
-        // Never leave the user stranded on the agent desktop.
-        crate::agentdesk::show_user();
-    }
-    if armed
-        && !FX_OWNER.get()
-        && let Some(h) = take_mutex(FX_MUTEX)
-    {
-        MUTEXES.with(|v| v.borrow_mut().retain(|m| *m != h));
-        FX_MUTEX_H.set(h);
-        FX_OWNER.set(true);
-    }
-    if !armed && FX_OWNER.get() {
-        release_fx_mutex();
-        FX_OWNER.set(false);
-    }
-    let owner = armed && FX_OWNER.get();
-    if owner {
-        let ind = ensure_indicator();
-        if ind != 0 {
-            position_indicator(ind);
-            // SAFETY: `ind` is our own window on this thread.
-            unsafe {
-                ShowWindow(ind as HWND, SW_SHOWNA);
-                let _ = SetWindowPos(
-                    ind as HWND,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-    } else {
-        let ind = INDICATOR.get();
-        if ind != 0 {
-            // SAFETY: `ind` is our own window on this thread.
-            unsafe {
-                ShowWindow(ind as HWND, SW_HIDE);
-            }
-        }
-    }
-}
-
-fn release_fx_mutex() {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    let h = FX_MUTEX_H.replace(0);
-    if h != 0 {
-        // SAFETY: the FX mutex handle this process created.
-        unsafe {
-            CloseHandle(h as _);
-        }
-    }
-}
-
-/// Create the banner window once (hidden). Desktop grant strip parked on
-/// a top corner so it does not cover top-center controls.
-fn ensure_indicator() -> isize {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, IDC_HAND, IsWindow, LoadCursorW, RegisterClassExW, WNDCLASSEXW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    };
-    let existing = INDICATOR.get();
-    if existing != 0 {
-        // SAFETY: `existing` is a handle we created on this thread.
-        if unsafe { IsWindow(existing as HWND) } != 0 {
-            return existing;
-        }
-        INDICATOR.set(0);
-    }
-    let name = wide(INDICATOR_CLASS);
-    // SAFETY: standard Win32 registration + creation on the UI thread.
-    unsafe {
-        let hinst = GetModuleHandleW(std::ptr::null());
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: 0,
-            lpfnWndProc: Some(indicator_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinst,
-            hIcon: std::ptr::null_mut(),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_HAND),
-            // Electric pink on dark: impossible to miss.
-            hbrBackground: windows_sys::Win32::Graphics::Gdi::CreateSolidBrush(0x0088_2eff),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: name.as_ptr(),
-            hIconSm: std::ptr::null_mut(),
-        };
-        RegisterClassExW(&raw const wc);
-        let (w, h) = indicator_size();
-        let title = wide("PixPilot");
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            name.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            w,
-            h,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
-        );
-        INDICATOR.set(hwnd as isize);
-        hwnd as isize
-    }
-}
-
-fn indicator_scale(v: i32) -> i32 {
-    use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-    // SAFETY: read-only system DPI query.
-    let dpi = unsafe { GetDpiForSystem().max(96) as i32 };
-    v * dpi / 96
-}
-
-fn indicator_size() -> (i32, i32) {
-    (indicator_scale(560), indicator_scale(34))
-}
-
-/// Place and size the banner on a top corner; right-click swaps sides.
-/// It stays still on hover so the user can always reach Stop.
-fn position_indicator(hwnd: isize) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
-        SystemParametersInfoW,
-    };
-    if hwnd == 0 {
+/// Mirror the session file into the visible state: while armed the tray
+/// icon carries the indicator (see [`tray_poll`]); when consent ends the
+/// agent cursor hides and the user desktop comes back.
+fn refresh_state(sh: &Shared) {
+    if current_grant(sh).is_some() {
         return;
     }
-    let (w, h) = indicator_size();
-    let mut rc = RECT::default();
-    // SAFETY: `rc` is a valid stack out pointer.
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            (&raw mut rc).cast::<core::ffi::c_void>(),
-            0,
-        );
-    }
-    let margin = indicator_scale(12);
-    let x = if INDICATOR_SIDE.get() < 0 {
-        rc.left + margin
-    } else {
-        rc.right - w - margin
-    };
-    let y = rc.top + margin;
-    // SAFETY: `hwnd` is our own indicator window on the UI thread.
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd as HWND,
-            std::ptr::null_mut(),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
-fn indicator_destroy() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
-    let ind = INDICATOR.get();
-    if ind != 0 {
-        // SAFETY: our own window on the UI thread.
-        unsafe {
-            DestroyWindow(ind as HWND);
-        }
-        INDICATOR.set(0);
-    }
-}
-
-/// Paints the warning strip.
-///
-/// SAFETY: `lppaint`/`lprc` out pointers are stack-owned; the text buffer
-/// outlives `DrawTextW`.
-unsafe extern "system" fn indicator_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, GetStockObject,
-        PAINTSTRUCT, SYSTEM_FONT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetClientRect, WM_CLOSE, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP,
-    };
-    unsafe {
-        match msg {
-            WM_PAINT => {
-                let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &raw mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &raw mut rc);
-                let font = GetStockObject(SYSTEM_FONT);
-                SelectObject(hdc, font);
-                SetBkMode(hdc, TRANSPARENT as i32);
-                SetTextColor(hdc, 0x0011_001f);
-                let text = if FRENCH.get() {
-                    "PixPilot Bureau | Clic pour arrêter (Ctrl+Alt+F10) | Clic droit pour déplacer"
-                } else {
-                    "PixPilot Desktop | Click to stop (Ctrl+Alt+F10) | Right-click to move"
-                };
-                let text: Vec<u16> = text.encode_utf16().collect();
-                DrawTextW(
-                    hdc,
-                    text.as_ptr(),
-                    text.len() as i32,
-                    &raw mut rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                EndPaint(hwnd, &raw const ps);
-                0
-            }
-            WM_RBUTTONUP => {
-                let side = INDICATOR_SIDE.get();
-                INDICATOR_SIDE.set(if side < 0 { 1 } else { -1 });
-                position_indicator(hwnd as isize);
-                0
-            }
-            WM_LBUTTONUP | WM_CLOSE => {
-                if let Some(sh) = shared()
-                    && revoke(&sh)
-                {
-                    eprintln!("PixPilot: input control stopped from the indicator");
-                }
-                post_state();
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
+    crate::cursor::hide();
+    // Never leave the user stranded on the agent desktop.
+    crate::agentdesk::show_user();
 }
 
 // ---- tray icon (resident only) -------------------------------------------
@@ -997,20 +741,6 @@ fn on_message(raw: &str) {
     };
     match v["type"].as_str() {
         Some("state") => post_state(),
-        Some("language") => {
-            FRENCH.set(v["language"] == "fr");
-            let ind = INDICATOR.get();
-            if ind != 0 {
-                // SAFETY: only repaint the indicator owned by this UI thread.
-                unsafe {
-                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(
-                        ind as HWND,
-                        std::ptr::null(),
-                        1,
-                    );
-                }
-            }
-        }
         Some("grant") => match arm() {
             Ok(()) => post_state(),
             Err(e) => post_error(&e),
@@ -1044,7 +774,7 @@ fn post_state() {
         "hotkey": hotkey_available(),
         "exe": exe_path(),
     }));
-    refresh_fx(&sh);
+    refresh_state(&sh);
 }
 
 fn post_error(message: &str) {
